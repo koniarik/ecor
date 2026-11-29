@@ -986,6 +986,33 @@ ecor::task<void> example(ecor::task_ctx& ctx) {
 
 If the callable returns `void`, the output sender emits `set_value_t()`.
 
+### unstoppable - Run to Completion Whatever Stop Is Requested
+
+`unstoppable` hands the sender it wraps a stop token that can never be stopped, as P2300's
+`unstoppable` does. A stop request of the awaiting task does not reach it, so it completes as
+it would have without one; every other query of the environment passes through. Cleanup that
+runs after a task's stop was requested needs it: without it, the first stoppable wait of the
+cleanup completes stopped and ends the task.
+
+```cpp
+// A driver polls `closed` with query_next() or drain_stopped().
+using closed_events = ecor::ll_source<
+    ecor::unit, ecor::set_value_t(), ecor::set_stopped_t(), ecor::get_stopped_t()>;
+
+ecor::task<void> release(ecor::task_ctx& ctx, closed_events& closed) {
+    co_await closed.schedule();
+}
+
+ecor::task<void> serve(ecor::task_ctx& ctx, closed_events& closed) {
+    co_await ecor::wait_until_stopped;
+    // The release waits for its handles although this task's stop was requested
+    co_await (release(ctx, closed) | ecor::unstoppable);
+}
+```
+
+> It holds nothing beyond the wrapped sender and its receiver, and registers no stop callback.
+> The wrapped sender can still complete stopped by itself.
+
 ## Custom Senders
 
 Writing a sender from scratch requires a `sender` struct, an op-state struct, and a `connect`

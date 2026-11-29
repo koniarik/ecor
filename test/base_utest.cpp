@@ -7372,6 +7372,228 @@ TEST_CASE( "then - basic operations" )
         }
 }
 
+namespace
+{
+        struct unstoppable_probe_tag
+        {
+        };
+
+        struct unstoppable_env
+        {
+                inplace_stop_token token;
+
+                [[nodiscard]] inplace_stop_token query( get_stop_token_t /*tag*/ ) const noexcept
+                {
+                        return token;
+                }
+
+                [[nodiscard]] int query( unstoppable_probe_tag /*tag*/ ) const noexcept
+                {
+                        return 7;
+                }
+        };
+
+        struct unstoppable_recv
+        {
+                using receiver_concept = receiver_t;
+
+                inplace_stop_token          token;
+                std::vector< std::string >* log;
+
+                void set_value() noexcept
+                {
+                        log->push_back( "value" );
+                }
+                void set_value( int v ) noexcept
+                {
+                        log->push_back( "value:" + std::to_string( v ) );
+                }
+                void set_error( int e ) noexcept
+                {
+                        log->push_back( "error:" + std::to_string( e ) );
+                }
+                void set_error( auto&& ) noexcept
+                {
+                        log->push_back( "error" );
+                }
+                void set_stopped() noexcept
+                {
+                        log->push_back( "stopped" );
+                }
+
+                [[nodiscard]] unstoppable_env get_env() const noexcept
+                {
+                        return { token };
+                }
+        };
+
+        struct env_probe
+        {
+                bool* stop_possible;
+                int*  answer;
+        };
+
+        /// Completes at once, recording what the environment it was connected with answers.
+        struct env_probe_sender
+        {
+                using sender_concept        = sender_t;
+                using completion_signatures = ecor::completion_signatures< set_value_t() >;
+
+                env_probe probe;
+
+                template < typename R >
+                struct op
+                {
+                        using operation_state_concept = operation_state_t;
+
+                        R         r;
+                        env_probe probe;
+
+                        void start() noexcept
+                        {
+                                auto const env       = ecor::get_env( r );
+                                *probe.stop_possible = get_stop_token( env ).stop_possible();
+                                *probe.answer        = env.query( unstoppable_probe_tag{} );
+                                r.set_value();
+                        }
+                };
+
+                template < typename R >
+                op< R > connect( R r ) &&
+                {
+                        return { std::move( r ), probe };
+                }
+        };
+
+        using unstoppable_ints =
+            ll_source< unit, set_value_t( int ), set_stopped_t(), get_stopped_t() >;
+}  // namespace
+
+static ecor::task< int > us_take_one( task_ctx&, unstoppable_ints& src )
+{
+        co_return co_await src.schedule();
+}
+
+static ecor::task< void >
+us_take_unstoppably( task_ctx& ctx, unstoppable_ints& src, std::vector< std::string >& log )
+{
+        int const v = co_await ( us_take_one( ctx, src ) | unstoppable );
+        log.push_back( "took:" + std::to_string( v ) );
+}
+
+static ecor::task< void >
+us_take_stoppably( task_ctx& ctx, unstoppable_ints& src, std::vector< std::string >& log )
+{
+        int const v = co_await us_take_one( ctx, src );
+        log.push_back( "took:" + std::to_string( v ) );
+}
+
+TEST_CASE( "unstoppable - the wrapped sender sees a token that cannot stop and every other query" )
+{
+        inplace_stop_source stop;
+        stop.request_stop();
+        std::vector< std::string > log;
+        bool                       stop_possible = true;
+        int                        answer        = 0;
+
+        auto op = ( env_probe_sender{ { &stop_possible, &answer } } | unstoppable )
+                      .connect( unstoppable_recv{ stop.get_token(), &log } );
+        op.start();
+
+        CHECK_FALSE( stop_possible );
+        CHECK( answer == 7 );
+        CHECK( log == std::vector< std::string >{ "value" } );
+}
+
+TEST_CASE( "unstoppable - a task's stop does not end a task it awaits unstoppably" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        unstoppable_ints           src;
+        std::vector< std::string > log;
+        inplace_stop_source        stop;
+
+        auto op = us_take_unstoppably( ctx, src, log )
+                      .connect( unstoppable_recv{ stop.get_token(), &log } );
+        op.start();
+        while ( ctx.core.run_once() ) {
+        }
+
+        stop.request_stop();
+        CHECK( src.drain_stopped() == 0 );
+        while ( ctx.core.run_once() ) {
+        }
+        CHECK( log.empty() );
+
+        auto* e = src.query_next();
+        REQUIRE( e != nullptr );
+        e->set_value( 3 );
+        while ( ctx.core.run_once() ) {
+        }
+        CHECK( log == std::vector< std::string >{ "took:3", "value" } );
+}
+
+TEST_CASE( "unstoppable - without it the same stop ends the awaited task and its awaiter" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        unstoppable_ints           src;
+        std::vector< std::string > log;
+        inplace_stop_source        stop;
+
+        auto op = us_take_stoppably( ctx, src, log )
+                      .connect( unstoppable_recv{ stop.get_token(), &log } );
+        op.start();
+        while ( ctx.core.run_once() ) {
+        }
+
+        stop.request_stop();
+        CHECK( src.drain_stopped() == 1 );
+        while ( ctx.core.run_once() ) {
+        }
+        CHECK( log == std::vector< std::string >{ "stopped" } );
+}
+
+TEST_CASE( "unstoppable - the wrapped sender's completions pass through" )
+{
+        ll_source< unit, set_value_t( int ), set_error_t( int ), set_stopped_t() > src;
+        inplace_stop_source                                                        stop;
+        std::vector< std::string >                                                 log;
+
+        auto valued =
+            unstoppable( src.schedule() ).connect( unstoppable_recv{ stop.get_token(), &log } );
+        auto failed =
+            unstoppable( src.schedule() ).connect( unstoppable_recv{ stop.get_token(), &log } );
+        auto stopped =
+            unstoppable( src.schedule() ).connect( unstoppable_recv{ stop.get_token(), &log } );
+        valued.start();
+        failed.start();
+        stopped.start();
+
+        src.query_next()->set_value( 3 );
+        src.query_next()->set_error( 4 );
+        src.query_next()->set_stopped();
+
+        CHECK( log == std::vector< std::string >{ "value:3", "error:4", "stopped" } );
+}
+
+TEST_CASE( "unstoppable - pipe and call build one sender that adds nothing to what it wraps" )
+{
+        using src_t     = ll_source< unit, set_value_t( int ) >;
+        using inner_t   = decltype( std::declval< src_t& >().schedule() );
+        using wrapped_t = decltype( std::declval< src_t& >().schedule() | unstoppable );
+
+        static_assert(
+            std::same_as< wrapped_t, decltype( unstoppable( std::declval< inner_t >() ) ) > );
+        static_assert( std::same_as<
+                       _sender_completions_t< wrapped_t, empty_env >,
+                       completion_signatures< set_value_t( int ) > > );
+        static_assert( sizeof( wrapped_t ) == sizeof( inner_t ) );
+        static_assert(
+            sizeof( connect_type< wrapped_t, _dummy_receiver > ) ==
+            sizeof( connect_type< inner_t, _dummy_receiver > ) );
+}
+
 // ─── task_holder test helpers ─────────────────────────────────────────────────
 
 namespace

@@ -5151,6 +5151,96 @@ inline constexpr struct then_t
 
 /// -------------------------------------------------------------------------------
 
+/// `Env` with a stop token that can never be stopped; every other query goes to `Env`.
+template < typename Env >
+struct _unstoppable_env
+{
+        ECOR_NO_UNIQUE_ADDRESS Env _env;
+
+        [[nodiscard]] never_stop_token query( get_stop_token_t /*tag*/ ) const noexcept
+        {
+                return {};
+        }
+
+        template < typename Tag >
+                requires(
+                    !std::same_as< Tag, get_stop_token_t > &&
+                    requires( Env const& e, Tag t ) { e.query( t ); } )
+        [[nodiscard]] decltype( auto ) query( Tag t ) const noexcept
+        {
+                return _env.query( t );
+        }
+};
+
+/// Runs `S` with a stop token that can never be stopped, so that no stop request of the
+/// receiver reaches it. Its completions are those of `S` in that environment, stopped included
+/// when `S` can stop by itself.
+///
+/// Usage: `co_await ( cleanup( ctx ) | ecor::unstoppable );`
+///
+/// It holds nothing beyond `S` and the receiver, and registers no stop callback.
+template < sender S >
+struct _unstoppable
+{
+        using sender_concept = sender_t;
+
+        template < typename Env >
+        using _env_t = _unstoppable_env< std::remove_cvref_t< Env > >;
+
+        template < typename Env >
+        _sender_completions_t< S, _env_t< Env > >
+        get_completion_signatures( Env&& /*env*/ ) noexcept
+        {
+                return {};
+        }
+
+        template < typename R >
+        struct _recv : R
+        {
+                using receiver_concept = receiver_t;
+
+                _recv( R r )
+                  : R( std::move( r ) )
+                {
+                }
+
+                [[nodiscard]] _env_t< env_type< R > > get_env() const noexcept
+                {
+                        return { ecor::get_env( static_cast< R const& >( *this ) ) };
+                }
+        };
+
+        template < receiver R >
+        auto connect( R receiver ) &&
+        {
+                static_assert(
+                    receiver_for< R, _unstoppable >,
+                    "Receiver does not satisfy the requirements for the unstoppable sender's completion signatures" );
+                return std::move( _s ).connect( _recv< R >{ std::move( receiver ) } );
+        }
+
+        S _s;
+};
+
+/// CPO wrapping a sender in `_unstoppable`, P2300's `unstoppable`: the sender runs to its own
+/// completion whatever stop the awaiting task or receiver requests.
+inline constexpr struct unstoppable_t
+{
+        template < sender S >
+        auto operator()( S s ) const
+        {
+                return _unstoppable< S >{ std::move( s ) };
+        }
+
+} unstoppable{};
+
+auto operator|( sender auto s, unstoppable_t /*tag*/ )
+{
+        return unstoppable( std::move( s ) );
+}
+
+/// -------------------------------------------------------------------------------
+
 /// Implementation base for `task_holder`. Templated only on `CFG`, so the restart loop, its
 /// resume thunk, the stop logic and the running operation state are instantiated once per
 /// configuration, regardless of how many different factory or context types are in use; a
