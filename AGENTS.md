@@ -330,10 +330,11 @@ moved items out into an `inplace_variant` of its own. Patterns and pitfalls from
   coroutine frame from that resource may fail to allocate, which drops the event with
   `task_allocation_failure`. The README states the sizing rule; nothing checks it.
 - **Several pumps free nodes out of order**, and test every corner of `circular_buffer_memory`.
-  Its tests in `base_utest.cpp` pin three bugs, two of them reachable by plain FIFO use: an
+  Its tests in `base_utest.cpp` pin four bugs, two of them reachable by plain FIFO use: an
   exact-fit wrap that handed out a block over the oldest live one, an index computed in the
-  index type that truncated past the buffer's end, and `used_bytes()` underflowing once the
-  newest block of a wrapped ring goes first.
+  index type that truncated past the buffer's end, `used_bytes()` underflowing once the
+  newest block of a wrapped ring goes first, and the space of blocks freed in front of the
+  newest one staying lost once that one goes too.
 - **The node vtable has no `take`.** `pop_value()` moves an element out in its typed row, and
   `try_pop()`'s `_take()` dispatches by the node's `index` over `value_type`, instantiated only
   where `try_pop()` is used. Call descriptors carry no vtable at all.

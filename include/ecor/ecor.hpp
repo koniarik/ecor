@@ -843,6 +843,13 @@ struct circular_buffer_memory : Base
         /// block and contains indices to the next and previous nodes in the linked list. The actual
         /// data for the block starts immediately after the node header in the buffer.
         ///
+        /// The header of a block freed between two live ones may stay linked as a gap marker: the
+        /// older live block's next_idx points at it, its own next_idx is the newer live block and
+        /// its prev_idx is npos. At most one marker stands between two live blocks, at the header
+        /// of the block that was allocated right behind the older one, which is where the free
+        /// space starts once every newer block is gone. A live block's prev_idx is always the
+        /// live block before it, npos for the oldest.
+        ///
         /// Public for testing purposes, but not intended for external use.
         struct _node
         {
@@ -896,6 +903,15 @@ private:
                 std::memcpy( buff + idx, &n, sizeof( _node ) );
         }
 
+        void _set_field(
+            uint8_t*    buff,
+            index_type  idx,
+            std::size_t offset_in_node,
+            index_type  value ) noexcept
+        {
+                std::memcpy( buff + idx + offset_in_node, &value, sizeof( index_type ) );
+        }
+
         void* _allocate( std::span< uint8_t > buff, std::size_t bytes, std::size_t align ) noexcept
         {
                 auto idx = _pick_index( buff, bytes, align );
@@ -921,32 +937,38 @@ private:
 
         void _deallocate( uint8_t* buff, void* p ) noexcept
         {
-                auto*            pp  = (uint8_t*) p - sizeof( _node );
-                index_type const idx = pp - buff;
-                _node const      n   = _get_node( buff, idx );
+                auto*            pp   = (uint8_t*) p - sizeof( _node );
+                index_type const idx  = pp - buff;
+                _node const      n    = _get_node( buff, idx );
+                index_type const prev = n.prev_idx;
 
-                if ( _first == idx ) {
-                        _first = n.next_idx;
-                } else {
-                        auto pn     = _get_node( buff, n.prev_idx );
-                        pn.next_idx = n.next_idx;
-                        _set_node( buff, n.prev_idx, pn );
+                // The live block after this one, behind a gap marker if there is one.
+                index_type next = n.next_idx;
+                if ( next != npos ) {
+                        _node const nn = _get_node( buff, next );
+                        if ( nn.prev_idx != idx )
+                                next = nn.next_idx;
                 }
+                if ( next == npos )
+                        _last = prev;
+                else
+                        _set_field( buff, next, offsetof( _node, prev_idx ), prev );
 
-                if ( _last == idx ) {
-                        _last = n.prev_idx;
-                        _next = idx;
+                if ( prev == npos ) {
+                        _first = next;
+                        if ( next == npos )
+                                _next = npos;
                 } else {
-                        auto nn     = _get_node( buff, n.next_idx );
-                        nn.prev_idx = n.prev_idx;
-                        _set_node( buff, n.next_idx, nn );
+                        // This block, or the gap marker in front of it.
+                        index_type const gap = _get_node( buff, prev ).next_idx;
+                        if ( next == npos ) {
+                                _next = gap;
+                                _set_field( buff, prev, offsetof( _node, next_idx ), npos );
+                        } else {
+                                _set_field( buff, gap, offsetof( _node, next_idx ), next );
+                                _set_field( buff, gap, offsetof( _node, prev_idx ), npos );
+                        }
                 }
-
-                // If buffer is now empty, reset _next to npos as well
-                if ( _first == npos && _last == npos )
-                        _next = npos;
-
-                _set_node( buff, idx, _node{ .next_idx = 0, .prev_idx = 0 } );
         }
 
 public:
@@ -967,8 +989,8 @@ public:
         /// Index of last node in the list, npos if empty. Public for testing purposes, but not
         /// intended for external use.
         index_type _last = npos;
-        /// Index of first free byte after _last, npos if empty. Public for testing purposes, but
-        /// not intended for external use.
+        /// Index where the free space behind _last starts, npos if empty. Public for testing
+        /// purposes, but not intended for external use.
         index_type _next = npos;
 
 private:
@@ -7569,8 +7591,9 @@ concept _queue_pushable = _queue_accepts< Q, U > && std::is_nothrow_move_constru
 /// rather than by a fixed count, and elements of very different sizes each cost only what they
 /// need. A `circular_buffer_memory` suits a queue drained by `pop()` or by one pump: the queue
 /// allocates at the tail and frees at the head, the order that resource reclaims without
-/// fragmenting. Several pumps free the nodes they hold as each handler finishes, and the ring
-/// reclaims space only up to the oldest node still held.
+/// fragmenting. Several pumps free the nodes they hold as each handler finishes, and the space
+/// of a node freed between two held ones is reused only once every older node, or every newer
+/// one, has been freed.
 /// Configuring `task_memory_resource` as `mem_type` collapses every queue in the program onto
 /// one instantiation of the internals.
 ///

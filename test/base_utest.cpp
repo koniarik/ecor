@@ -21,6 +21,7 @@
 /// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 /// SOFTWARE.
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <semaphore>
+#include <sstream>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -41,8 +43,11 @@
 
 #include <algorithm>
 #include <deque>
+#include <limits>
 #include <list>
 #include <map>
+#include <numeric>
+#include <random>
 #include <variant>
 #include <vector>
 
@@ -2267,6 +2272,21 @@ TEST_CASE( "_align_idx" )
         }
 }
 
+/// The elements of `range`, for a CAPTURE of a container doctest cannot print.
+template < typename Range >
+static std::string to_text( Range const& range )
+{
+        std::ostringstream os;
+        os << '{';
+        char const* separator = " ";
+        for ( auto const& element : range ) {
+                os << separator << +element;
+                separator = ", ";
+        }
+        os << " }";
+        return os.str();
+}
+
 TEST_CASE( "circular_buffer_memory" )
 {
         alignas( std::max_align_t ) uint8_t buffer_storage[1024];
@@ -2362,9 +2382,116 @@ TEST_CASE( "circular_buffer_memory_wraparound" )
         mem.deallocate( wrap_ptr, 16, 1 );
 }
 
+TEST_CASE(
+    "circular_buffer_memory - freeing the newest block gives back the blocks freed before it" )
+{
+        std::array< uint8_t, 64 >         buffer;
+        circular_buffer_memory< uint8_t > mem{ std::span{ buffer } };
+
+        void* older = mem.allocate( 8, 1 );
+        REQUIRE( older );
+        std::size_t const before = mem.used_bytes();
+        void*             middle = mem.allocate( 8, 1 );
+        void*             newest = mem.allocate( 8, 1 );
+        REQUIRE( ( middle && newest ) );
+        mem.deallocate( middle, 8, 1 );
+        mem.deallocate( newest, 8, 1 );
+        CHECK( mem.used_bytes() == before );
+
+        void* again = mem.allocate( 8, 1 );
+        CHECK( again == middle );
+        mem.deallocate( again, 8, 1 );
+        mem.deallocate( older, 8, 1 );
+        CHECK( mem.used_bytes() == 0 );
+}
+
+TEST_CASE(
+    "circular_buffer_memory - blocks freed in any order behind a live one come back together" )
+{
+        std::array< int, 3 > order{ 0, 1, 2 };
+        do {
+                CAPTURE( to_text( order ) );
+                std::array< uint8_t, 64 >         buffer;
+                circular_buffer_memory< uint8_t > mem{ std::span{ buffer } };
+
+                void* older = mem.allocate( 8, 1 );
+                REQUIRE( older );
+                std::size_t const      before = mem.used_bytes();
+                std::array< void*, 3 > middle{};
+                for ( void*& p : middle ) {
+                        p = mem.allocate( 8, 1 );
+                        REQUIRE( p );
+                }
+                void* newest = mem.allocate( 8, 1 );
+                REQUIRE( newest );
+
+                for ( int i : order )
+                        mem.deallocate( middle[i], 8, 1 );
+                mem.deallocate( newest, 8, 1 );
+                CHECK( mem.used_bytes() == before );
+
+                void* again = mem.allocate( 8, 1 );
+                CHECK( again == middle[0] );
+                mem.deallocate( again, 8, 1 );
+                mem.deallocate( older, 8, 1 );
+                CHECK( mem.used_bytes() == 0 );
+        } while ( std::next_permutation( order.begin(), order.end() ) );
+}
+
+TEST_CASE( "circular_buffer_memory - the oldest block goes while a freed one stands behind it" )
+{
+        std::array< uint8_t, 64 >         buffer;
+        circular_buffer_memory< uint8_t > mem{ std::span{ buffer } };
+
+        void* a = mem.allocate( 8, 1 );
+        REQUIRE( a );
+        std::size_t const one = mem.used_bytes();
+        void*             b   = mem.allocate( 8, 1 );
+        void*             c   = mem.allocate( 8, 1 );
+        REQUIRE( ( b && c ) );
+        mem.deallocate( b, 8, 1 );
+        mem.deallocate( a, 8, 1 );
+        CHECK( mem.used_bytes() == one );
+
+        void* d = mem.allocate( 8, 1 );
+        REQUIRE( d );
+        CHECK( mem.used_bytes() == 2 * one );
+        mem.deallocate( c, 8, 1 );
+        mem.deallocate( d, 8, 1 );
+        CHECK( mem.used_bytes() == 0 );
+}
+
+TEST_CASE( "circular_buffer_memory - a wrapped block freed before the newest one comes back" )
+{
+        std::array< uint8_t, 64 >         buffer;
+        circular_buffer_memory< uint8_t > mem{ std::span{ buffer } };
+
+        void* a = mem.allocate( 18, 1 );
+        void* b = mem.allocate( 18, 1 );
+        void* c = mem.allocate( 18, 1 );
+        REQUIRE( ( a && b && c ) );
+        mem.deallocate( a, 18, 1 );
+        void* d = mem.allocate( 4, 1 );
+        void* e = mem.allocate( 4, 1 );
+        REQUIRE( ( d && e ) );
+        REQUIRE( d < b );
+
+        mem.deallocate( d, 4, 1 );
+        mem.deallocate( e, 4, 1 );
+        void* f = mem.allocate( 4, 1 );
+        CHECK( f == d );
+
+        mem.deallocate( f, 4, 1 );
+        mem.deallocate( b, 18, 1 );
+        mem.deallocate( c, 18, 1 );
+        CHECK( mem.used_bytes() == 0 );
+}
+
 TEST_CASE( "circular_buffer_memory - a wrapped block that ends at the oldest one fills the ring" )
 {
-        std::array< uint8_t, 60 >         buffer;
+        // Three blocks of 18 bytes fill it exactly.
+        std::array< uint8_t, 3 * ( 18 + sizeof( circular_buffer_memory< uint8_t >::_node ) ) >
+                                          buffer;
         circular_buffer_memory< uint8_t > mem{ std::span{ buffer } };
 
         void* a = mem.allocate( 18, 1 );
@@ -2842,136 +2969,187 @@ static bool is_aligned( void* ptr, std::size_t alignment )
         return reinterpret_cast< std::uintptr_t >( ptr ) % alignment == 0;
 }
 
-// Check if two memory blocks overlap
-static bool blocks_overlap( void* ptr1, std::size_t size1, void* ptr2, std::size_t size2 )
+// The bytes of a block start at a value that follows from its id and grow by seven, so that
+// bytes moved within a block or from another block show.
+static uint8_t first_block_byte( int id )
 {
-        auto start1 = reinterpret_cast< std::uintptr_t >( ptr1 );
-        auto end1   = start1 + size1;
-        auto start2 = reinterpret_cast< std::uintptr_t >( ptr2 );
-        auto end2   = start2 + size2;
-
-        return !( end1 <= start2 || end2 <= start1 );
+        return static_cast< uint8_t >( static_cast< unsigned >( id ) * 31U + 1U );
 }
 
-// Comprehensive sanity check for circular_buffer_memory
+static void fill_block( allocated_block const& block )
+{
+        auto*   bytes = static_cast< uint8_t* >( block.ptr );
+        uint8_t byte  = first_block_byte( block.id );
+        for ( std::size_t i = 0; i < block.size; ++i ) {
+                bytes[i] = byte;
+                byte     = static_cast< uint8_t >( byte + 7 );
+        }
+}
+
+static bool block_intact( allocated_block const& block )
+{
+        auto const* bytes = static_cast< uint8_t const* >( block.ptr );
+        uint8_t     byte  = first_block_byte( block.id );
+        for ( std::size_t i = 0; i < block.size; ++i ) {
+                if ( bytes[i] != byte )
+                        return false;
+                byte = static_cast< uint8_t >( byte + 7 );
+        }
+        return true;
+}
+
+// Checks the ring against its live blocks, given in allocation order and filled by
+// fill_block(). `max_align` is the largest alignment any block of the ring was allocated with.
+// No link of the ring is followed: each header is read where a live block puts it, so a broken
+// list cannot keep the test walking. The first thing found wrong ends the test case, since
+// another call on such a ring may write anywhere.
 template < typename IndexType, typename Base >
 static void sanity_check_buffer(
     circular_buffer_memory< IndexType, Base >& buffer,
     std::span< uint8_t >                       buff_span,
     std::vector< allocated_block > const&      allocated_blocks,
-    std::string const&                         context )
+    std::string const&                         context,
+    std::size_t                                max_align )
 {
-        using index_type = IndexType;
-        auto const npos  = circular_buffer_memory< IndexType, Base >::npos;
+        using buffer_type        = circular_buffer_memory< IndexType, Base >;
+        std::size_t const npos   = buffer_type::npos;
+        std::size_t const header = sizeof( typename buffer_type::_node );
+        std::size_t const size   = buff_span.size();
+        std::size_t const count  = allocated_blocks.size();
+        std::size_t const first  = buffer._first;
+        std::size_t const last   = buffer._last;
+        std::size_t const next   = buffer._next;
 
-        // 1. Check that all allocated blocks are within buffer bounds
-        auto buff_start = reinterpret_cast< std::uintptr_t >( buff_span.data() );
-        auto buff_end   = buff_start + buff_span.size();
+        // Ends the test case with `what` unless `ok`.
+        auto const expect = [&]( bool ok, auto const&... what ) {
+                if ( ok )
+                        return;
+                std::ostringstream os;
+                ( os << ... << what );
+                FAIL( context << ": " << os.str() );
+        };
 
+        if ( count == 0 ) {
+                expect( first == npos, "_first is ", first, " in an empty ring" );
+                expect( last == npos, "_last is ", last, " in an empty ring" );
+                expect( next == npos, "_next is ", next, " in an empty ring" );
+                expect( buffer.used_bytes() == 0, "an empty ring has bytes in use" );
+                return;
+        }
+
+        // 1. Each block lies in the buffer behind its header, aligned and with its bytes intact.
+        auto const buff_start = reinterpret_cast< std::uintptr_t >( buff_span.data() );
+        std::vector< std::size_t > at;  // Offset of each block's header.
+        at.reserve( count );
         for ( auto const& block : allocated_blocks ) {
-                auto ptr_val = reinterpret_cast< std::uintptr_t >( block.ptr );
-                INFO( context << ": Block " << block.id << " ptr out of bounds" );
-                CHECK( ptr_val >= buff_start );
-                CHECK( ptr_val + block.size <= buff_end );
-
-                // Check alignment
-                INFO( context << ": Block " << block.id << " misaligned" );
-                CHECK( is_aligned( block.ptr, block.align ) );
+                auto const ptr_val = reinterpret_cast< std::uintptr_t >( block.ptr );
+                expect(
+                    ptr_val >= buff_start + header && ptr_val + block.size <= buff_start + size,
+                    "Block ",
+                    block.id,
+                    " out of bounds" );
+                at.push_back( ptr_val - buff_start - header );
+                expect( is_aligned( block.ptr, block.align ), "Block ", block.id, " misaligned" );
+                expect( block_intact( block ), "Block ", block.id, " was overwritten" );
         }
 
-        // 2. Check that no blocks overlap
-        for ( std::size_t i = 0; i < allocated_blocks.size(); ++i ) {
-                for ( std::size_t j = i + 1; j < allocated_blocks.size(); ++j ) {
-                        INFO(
-                            context << ": Blocks " << allocated_blocks[i].id << " and "
-                                    << allocated_blocks[j].id << " overlap" );
-                        CHECK( !blocks_overlap(
-                            allocated_blocks[i].ptr,
-                            allocated_blocks[i].size,
-                            allocated_blocks[j].ptr,
-                            allocated_blocks[j].size ) );
-                }
+        // 2. Counted from the oldest block, the blocks follow each other in allocation order
+        // and end within one lap. No two of them overlap then, headers included.
+        std::size_t const origin = at.front();
+        auto const        lap    = [&]( std::size_t idx ) {
+                return idx >= origin ? idx - origin : idx + size - origin;
+        };
+        auto const lap_end = [&]( std::size_t i ) {
+                return lap( at[i] ) + header + allocated_blocks[i].size;
+        };
+        for ( std::size_t i = 1; i < count; ++i )
+                expect(
+                    lap( at[i] ) >= lap_end( i - 1 ),
+                    "Block ",
+                    allocated_blocks[i].id,
+                    " starts in front of the end of block ",
+                    allocated_blocks[i - 1].id );
+        expect( lap_end( count - 1 ) <= size, "the blocks take more than one lap" );
+
+        // 3. Each header names the live block before it and the one after it, the latter
+        // directly or through one gap marker that lies between the two.
+        expect( first == at.front(), "_first is ", first, ", the oldest block at ", at.front() );
+        expect( last == at.back(), "_last is ", last, ", the newest block at ", at.back() );
+        for ( std::size_t i = 0; i < count; ++i ) {
+                int const         id   = allocated_blocks[i].id;
+                auto const        node = buffer._get_node( buff_span.data(), (IndexType) at[i] );
+                std::size_t const prev = i == 0 ? npos : at[i - 1];
+                std::size_t const succ = i + 1 == count ? npos : at[i + 1];
+                expect(
+                    node.prev_idx == prev,
+                    "Block ",
+                    id,
+                    " has prev_idx ",
+                    std::size_t{ node.prev_idx },
+                    " in place of ",
+                    prev );
+                std::size_t const marker = node.next_idx;
+                if ( marker == succ )
+                        continue;
+                expect(
+                    succ != npos && marker <= size && size - marker >= header,
+                    "Block ",
+                    id,
+                    " has next_idx ",
+                    marker,
+                    " in place of ",
+                    succ );
+                auto const m = buffer._get_node( buff_span.data(), (IndexType) marker );
+                expect(
+                    m.prev_idx == npos && m.next_idx == succ,
+                    "the gap marker behind block ",
+                    id,
+                    " holds ",
+                    std::size_t{ m.next_idx },
+                    " and ",
+                    std::size_t{ m.prev_idx },
+                    " in place of ",
+                    succ,
+                    " and npos" );
+                expect(
+                    lap( marker ) >= lap_end( i ) && lap( marker ) + header <= lap( succ ),
+                    "the gap marker behind block ",
+                    id,
+                    " lies outside the gap, at ",
+                    marker );
         }
 
-        // 3. Validate internal linked list structure
-        if ( buffer._first != npos ) {
-                std::set< index_type >    visited;
-                index_type                current = buffer._first;
-                index_type                prev    = npos;
-                std::vector< index_type > node_indices;
-
-                // Walk forward through the list
-                while ( current != npos ) {
-                        INFO(
-                            context << ": Circular reference or infinite loop detected at node "
-                                    << (int) current );
-                        CHECK( visited.find( current ) == visited.end() );
-                        visited.insert( current );
-                        node_indices.push_back( current );
-
-                        // Check node is within buffer bounds
-                        INFO( context << ": Node " << (int) current << " out of bounds" );
-                        CHECK( current < buff_span.size() );
-
-                        auto node = buffer._get_node( buff_span.data(), current );
-
-                        // Check prev link consistency
-                        INFO(
-                            context << ": Node " << (int) current << " has inconsistent prev_idx" );
-                        CHECK( node.prev_idx == prev );
-
-                        prev    = current;
-                        current = node.next_idx;
-                }
-
-                // Verify _last is correct
-                INFO( context << ": _last pointer inconsistent" );
-                CHECK( buffer._last == node_indices.back() );
-
-                // Walk backward to verify bidirectional consistency
-                current                        = buffer._last;
-                index_type                next = npos;
-                std::vector< index_type > reverse_nodes;
-
-                while ( current != npos ) {
-                        reverse_nodes.push_back( current );
-                        auto node = buffer._get_node( buff_span.data(), current );
-
-                        INFO(
-                            context << ": Node " << (int) current
-                                    << " has inconsistent next_idx in reverse walk" );
-                        CHECK( node.next_idx == next );
-
-                        next    = current;
-                        current = node.prev_idx;
-                }
-
-                // Verify forward and backward walks visit same nodes
-                std::reverse( reverse_nodes.begin(), reverse_nodes.end() );
-                INFO( context << ": Forward and backward walks don't match" );
-                CHECK( node_indices == reverse_nodes );
-        } else {
-                // If first is npos, last should also be npos
-                INFO( context << ": _first is npos but _last is not" );
-                CHECK( buffer._last == npos );
-        }
-
-        // 4. Verify each allocated block corresponds to a node in the linked list
-        // (This is implicit in the structure, but we check that the pointers we have
-        // are actually pointing into the buffer at valid locations)
-        for ( auto const& block : allocated_blocks ) {
-                // Calculate where the node header should be
-                using buffer_type = std::remove_reference_t< decltype( buffer ) >;
-                auto* node_ptr    = reinterpret_cast< uint8_t* >( block.ptr ) -
-                                    sizeof( typename buffer_type::_node );
-                auto  node_idx    = node_ptr - buff_span.data();
-
-                INFO( context << ": Block " << block.id << " node header would be out of bounds" );
-                CHECK( node_idx >= 0 );
-                CHECK( node_idx < buff_span.size() );
-        }
+        // 4. Free space starts behind every block: at the newest block's end or at the header
+        // of a block freed behind it. That header is less than an alignment away from the end,
+        // or from the buffer's start when its block had wrapped.
+        std::size_t const newest_end = at.back() + header + allocated_blocks.back().size;
+        // Free space that starts at the oldest block is a lap away from it: the ring is full.
+        std::size_t const lap_next = next > origin ? next - origin : next + size - origin;
+        expect( next <= size, "_next lies outside the buffer, at ", next );
+        expect(
+            lap_next >= lap_end( count - 1 ),
+            "free space starts inside the live blocks, at ",
+            next );
+        expect(
+            next != origin || newest_end == origin,
+            "free space starts at the oldest block, where no block ends" );
+        expect(
+            next >= newest_end ? next - newest_end < max_align : next < max_align,
+            "free space starts at ",
+            next,
+            ", too far behind the newest block, which ends at ",
+            newest_end );
+        expect(
+            buffer.used_bytes() == lap_next,
+            "used_bytes() is ",
+            buffer.used_bytes(),
+            ", the oldest block and free space are ",
+            lap_next,
+            " apart" );
 }
 
+// Largest alignment an event of execute_event_f() may ask for.
+static constexpr std::size_t max_event_align = 32;
 
 template < typename Buffer >
 static void execute_event_f(
@@ -2986,6 +3164,7 @@ static void execute_event_f(
         std::string context = "Event " + std::to_string( event_num );
 
         if ( event.type == event_type::alloc ) {
+                REQUIRE( event.align <= max_event_align );
                 void* ptr = buffer.allocate( event.size, event.align );
 
                 INFO( context << ": Allocation should succeed but got nullptr" );
@@ -2994,12 +3173,11 @@ static void execute_event_f(
                 int id = event.id >= 0 ? event.id : next_id++;
                 allocated_blocks.emplace_back( ptr, event.size, event.align, id );
                 id_to_index[id] = allocated_blocks.size() - 1;
-
-                // Fill with pattern for debugging
-                std::memset( ptr, 0xAA + ( id % 16 ), event.size );
+                fill_block( allocated_blocks.back() );
 
                 INFO( context << ": After allocation " << id );
-                sanity_check_buffer( buffer, buff_span, allocated_blocks, context );
+                sanity_check_buffer(
+                    buffer, buff_span, allocated_blocks, context, max_event_align );
         } else if ( event.type == event_type::dealloc ) {
                 INFO( context << ": Deallocation ID " << event.id << " not found" );
                 REQUIRE( id_to_index.find( event.id ) != id_to_index.end() );
@@ -3020,7 +3198,8 @@ static void execute_event_f(
                                 --index;
 
                 INFO( context << ": After deallocation " << event.id );
-                sanity_check_buffer( buffer, buff_span, allocated_blocks, context );
+                sanity_check_buffer(
+                    buffer, buff_span, allocated_blocks, context, max_event_align );
         } else if ( event.type == event_type::failed_alloc ) {
                 void* ptr = buffer.allocate( event.size, event.align );
 
@@ -3031,9 +3210,1107 @@ static void execute_event_f(
 
                 // State shouldn't change on failed allocation
                 INFO( context << ": After failed allocation attempt" );
-                sanity_check_buffer( buffer, buff_span, allocated_blocks, context );
+                sanity_check_buffer(
+                    buffer, buff_span, allocated_blocks, context, max_event_align );
         }
 };
+
+// A ring over a buffer of its own. It keeps the live blocks in allocation order, each filled
+// by fill_block(), and names a block by the offset of its data in the buffer. Every call checks
+// the whole ring, that a new block lies where expected_place() says and that free space starts
+// at expected_next.
+template < typename IndexType, std::size_t N >
+struct checked_ring
+{
+        using mem_type = circular_buffer_memory< IndexType, noop_base >;
+
+        static constexpr std::size_t header    = sizeof( typename mem_type::_node );
+        static constexpr std::size_t npos      = mem_type::npos;
+        static constexpr std::size_t max_align = 64;
+        // What alloc() returns when the ring has no room.
+        static constexpr std::size_t refused = std::numeric_limits< std::size_t >::max();
+
+        alignas( max_align ) std::array< uint8_t, N > storage;
+        mem_type mem{ std::span< uint8_t, N >{ storage } };
+        // In allocation order.
+        std::vector< allocated_block > live;
+        // For each live block, the header of the latest block allocated while it was the newest
+        // one: where free space starts once it is the newest one again.
+        std::vector< std::size_t > behind;
+        std::size_t                expected_next = npos;
+        int                        next_id       = 0;
+        int                        calls         = 0;
+        // True during a call and for good once a check has failed in one: the ring is not
+        // called again then, since it may write anywhere.
+        bool failed = false;
+
+        checked_ring()
+        {
+                storage.fill( 0xEE );
+        }
+
+        checked_ring( checked_ring const& )            = delete;
+        checked_ring& operator=( checked_ring const& ) = delete;
+
+        [[nodiscard]] std::size_t first() const
+        {
+                return mem._first;
+        }
+
+        [[nodiscard]] std::size_t last() const
+        {
+                return mem._last;
+        }
+
+        [[nodiscard]] std::size_t next() const
+        {
+                return mem._next;
+        }
+
+        [[nodiscard]] std::size_t used() const
+        {
+                return mem.used_bytes();
+        }
+
+        [[nodiscard]] std::size_t offset_of( allocated_block const& block ) const
+        {
+                return static_cast< std::size_t >(
+                    static_cast< uint8_t const* >( block.ptr ) - storage.data() );
+        }
+
+        // Offset of the data of a new block: behind the newest block where it fits in front of
+        // the buffer's end or, in a wrapped ring, of the oldest block; else at the buffer's
+        // start, in front of the oldest block; `refused` where it fits neither.
+        [[nodiscard]] std::size_t expected_place( std::size_t size, std::size_t align ) const
+        {
+                auto const place = [&]( std::size_t from, std::size_t limit ) {
+                        std::size_t const data = ( from + header + align - 1 ) / align * align;
+                        return data <= limit && limit - data >= size ? data : refused;
+                };
+                if ( live.empty() )
+                        return place( 0, N );
+                std::size_t const oldest = offset_of( live.front() ) - header;
+                if ( oldest >= expected_next )
+                        return place( expected_next, oldest );
+                std::size_t const data = place( expected_next, N );
+                return data != refused ? data : place( 0, oldest );
+        }
+
+        // Offset of the new block's data, `refused` when the ring has no room.
+        std::size_t alloc( std::size_t size, std::size_t align = 1 )
+        {
+                std::string const context = enter();
+                REQUIRE_MESSAGE(
+                    align <= max_align,
+                    context << ": the storage is aligned for no more than max_align" );
+                std::size_t const expected = expected_place( size, align );
+                std::array const  before{ first(), last(), next() };
+                void*             p  = mem.allocate( size, align );
+                std::size_t       at = refused;
+                if ( p ) {
+                        auto const addr  = reinterpret_cast< std::uintptr_t >( p );
+                        auto const start = reinterpret_cast< std::uintptr_t >( storage.data() );
+                        REQUIRE_MESSAGE(
+                            ( addr >= start + header && addr + size <= start + N ),
+                            context << ": the block lies outside the buffer" );
+                        at = addr - start;
+                        if ( !live.empty() )
+                                behind.back() = at - header;
+                        live.emplace_back( p, size, align, next_id++ );
+                        behind.push_back( npos );
+                        fill_block( live.back() );
+                        expected_next = at + size;
+                } else {
+                        REQUIRE_MESSAGE(
+                            ( before == std::array{ first(), last(), next() } ),
+                            context << ": a refused request changed the ring" );
+                }
+                REQUIRE_MESSAGE(
+                    at == expected,
+                    context << ": the block is not where the ring is expected to put it" );
+                leave( context );
+                return at;
+        }
+
+        // Frees the block whose data starts at offset `at`.
+        void release( std::size_t at )
+        {
+                std::string const context = enter();
+                auto const        it      = std::ranges::find_if( live, [&]( auto const& block ) {
+                        return offset_of( block ) == at;
+                } );
+                REQUIRE_MESSAGE( it != live.end(), context << ": no live block at " << at );
+                REQUIRE_MESSAGE(
+                    block_intact( *it ), context << ": Block " << it->id << " was overwritten" );
+                // What its user leaves in a block must not matter to the ring.
+                std::memset( it->ptr, it->id % 2 == 0 ? 0x00 : 0xFF, it->size );
+                mem.deallocate( it->ptr, it->size, it->align );
+
+                bool const newest = it + 1 == live.end();
+                behind.erase( behind.begin() + ( it - live.begin() ) );
+                live.erase( it );
+                if ( live.empty() )
+                        expected_next = npos;
+                else if ( newest )
+                        expected_next = behind.back();
+                leave( context );
+        }
+
+private:
+        // Names the call in the messages of its checks.
+        std::string enter()
+        {
+                std::string context = "call " + std::to_string( ++calls );
+                REQUIRE_MESSAGE( !failed, context << ": the ring has failed a check before" );
+                failed = true;
+                return context;
+        }
+
+        void leave( std::string const& context )
+        {
+                sanity_check_buffer( mem, storage, live, context, max_align );
+                REQUIRE_MESSAGE(
+                    next() == expected_next,
+                    context << ": free space does not start where it is expected to" );
+                failed = false;
+        }
+};
+
+// One way for a block to go. `count` blocks of eight bytes with their header are allocated
+// into a ring of 64 bytes, at 0, 8, 16 and so on, and the ones numbered in `freed` go in that
+// order. The ring's _first, _last and _next and its used bytes are expected afterwards.
+struct free_case
+{
+        std::string                what;
+        std::size_t                count;
+        std::vector< std::size_t > freed;
+        std::size_t                first;
+        std::size_t                last;
+        std::size_t                next;
+        std::size_t                used;
+};
+
+TEST_CASE( "circular_buffer_memory - each way a block goes leaves the ring as expected" )
+{
+        using ring_type                    = checked_ring< uint8_t, 64 >;
+        static constexpr std::size_t   non = ring_type::npos;
+        std::vector< free_case > const cases{
+            { "the only block", 1, { 0 }, non, non, non, 0 },
+            { "the newest block, the oldest one in front of it", 2, { 1 }, 0, 0, 8, 8 },
+            { "the oldest block, the newest one behind it", 2, { 0 }, 8, 8, 16, 8 },
+            { "the newest block of three", 3, { 2 }, 0, 8, 16, 16 },
+            { "a block between two live ones", 3, { 1 }, 0, 16, 24, 24 },
+            { "a block with a freed one in front of it", 4, { 1, 2 }, 0, 24, 32, 32 },
+            { "a block with a freed one behind it", 4, { 2, 1 }, 0, 24, 32, 32 },
+            { "a block with freed ones on both sides", 5, { 1, 3, 2 }, 0, 32, 40, 40 },
+            { "the newest block with a freed one in front of it", 3, { 1, 2 }, 0, 0, 8, 8 },
+            { "the newest block with three freed ones in front of it",
+              5,
+              { 2, 1, 3, 4 },
+              0,
+              0,
+              8,
+              8 },
+            { "the newest block with a freed one further in front", 5, { 1, 4 }, 0, 24, 32, 32 },
+            { "the oldest block with a freed one behind it", 4, { 1, 0 }, 16, 24, 32, 16 },
+            { "the oldest block with a freed one further behind", 5, { 2, 0 }, 8, 32, 40, 32 },
+            { "the oldest block with freed ones up to the newest", 4, { 1, 2, 0 }, 24, 24, 32, 8 },
+            { "the newest block once the oldest one went with a freed one behind it",
+              4,
+              { 1, 0, 3 },
+              16,
+              16,
+              24,
+              8 },
+            { "the last block left", 3, { 1, 0, 2 }, non, non, non, 0 },
+            { "every block, the newest first", 4, { 3, 2, 1, 0 }, non, non, non, 0 },
+            { "every block, the oldest first", 4, { 0, 1, 2, 3 }, non, non, non, 0 },
+        };
+
+        for ( auto const& c : cases ) {
+                CAPTURE( c.what );
+                ring_type ring;
+                for ( std::size_t i = 0; i < c.count; ++i )
+                        REQUIRE( ring.alloc( 6 ) == 8 * i + 2 );
+                for ( std::size_t const i : c.freed )
+                        ring.release( 8 * i + 2 );
+
+                CHECK( ring.first() == c.first );
+                CHECK( ring.last() == c.last );
+                CHECK( ring.next() == c.next );
+                CHECK( ring.used() == c.used );
+                // The next block starts where free space does.
+                CHECK( ring.alloc( 6 ) == ( c.next == non ? 0 : c.next ) + 2 );
+        }
+}
+
+// Frees the blocks of `ring` that `order` names by their place among its live blocks, which
+// lie one behind the other with no freed block in between. After each free, the ring's oldest
+// and newest blocks are the ones left and free space starts at the first block freed behind
+// the newest one. With `probing`, a block like that freed one is then allocated, has to get
+// the same memory, and is freed again.
+template < typename Ring >
+static void free_in_order( Ring& ring, std::vector< std::size_t > const& order, bool probing )
+{
+        std::vector< allocated_block > const blocks    = ring.live;
+        auto const                           header_of = [&]( std::size_t i ) {
+                return ring.offset_of( blocks[i] ) - Ring::header;
+        };
+
+        // Where one more byte goes while the newest of the blocks is live.
+        std::size_t behind_all = Ring::refused;
+        if ( probing ) {
+                behind_all = ring.alloc( 1 );
+                REQUIRE( behind_all != Ring::refused );
+                ring.release( behind_all );
+        }
+        // Where free space starts until the newest of the blocks goes.
+        std::size_t const end = ring.next();
+
+        std::vector< bool > live( blocks.size(), true );
+        for ( std::size_t const i : order ) {
+                CAPTURE( i );
+                ring.release( ring.offset_of( blocks[i] ) );
+                live[i] = false;
+
+                auto const oldest =
+                    static_cast< std::size_t >( std::ranges::find( live, true ) - live.begin() );
+                if ( oldest == live.size() ) {
+                        CHECK( ring.first() == Ring::npos );
+                        CHECK( ring.last() == Ring::npos );
+                        CHECK( ring.next() == Ring::npos );
+                        CHECK( ring.used() == 0 );
+                        if ( probing ) {
+                                CHECK( ring.alloc( 1 ) == Ring::header );
+                                ring.release( Ring::header );
+                        }
+                        continue;
+                }
+                auto const newest = static_cast< std::size_t >(
+                    live.rend() - std::ranges::find( live.rbegin(), live.rend(), true ) - 1 );
+                bool const        behind_newest = newest + 1 == blocks.size();
+                std::size_t const first         = header_of( oldest );
+                std::size_t const last          = header_of( newest );
+                std::size_t const next          = behind_newest ? end : header_of( newest + 1 );
+                CHECK( ring.first() == first );
+                CHECK( ring.last() == last );
+                CHECK( ring.next() == next );
+                CHECK(
+                    ring.used() ==
+                    ( next > first ? next - first : ring.storage.size() - first + next ) );
+                if ( !probing )
+                        continue;
+
+                std::size_t probe = Ring::refused;
+                if ( behind_newest ) {
+                        probe = ring.alloc( 1 );
+                        CHECK( probe == behind_all );
+                } else {
+                        auto const& freed = blocks[newest + 1];
+                        probe             = ring.alloc( freed.size, freed.align );
+                        CHECK( probe == ring.offset_of( freed ) );
+                }
+                if ( probe != Ring::refused )
+                        ring.release( probe );
+                CHECK( ring.first() == first );
+                CHECK( ring.last() == last );
+                CHECK( ring.next() == next );
+        }
+}
+
+// A ring of unaligned blocks that take `slot` bytes each with their header, so that the number
+// of blocks allocated before a block says where it lies. A test keeps up to `blocks` of them
+// live and needs one slot more.
+template < typename IndexType, std::size_t Size, std::size_t Slot, std::size_t Blocks >
+struct ring_slots
+{
+        using index_type = IndexType;
+
+        static constexpr std::size_t size   = Size;
+        static constexpr std::size_t slot   = Slot;
+        static constexpr std::size_t blocks = Blocks;
+};
+
+// The last slot ends at the buffer's end.
+using slots_u8 = ring_slots< uint8_t, 64, 8, 5 >;
+// The four bytes behind the last slot are too few for a block.
+using slots_u8_tail = ring_slots< uint8_t, 100, 16, 4 >;
+// One byte of data in each block.
+using slots_u8_small = ring_slots< uint8_t, 15, 3, 4 >;
+// The last slot ends at npos.
+using slots_u8_max  = ring_slots< uint8_t, 255, 17, 4 >;
+using slots_u16     = ring_slots< uint16_t, 300, 30, 4 >;
+using slots_u16_max = ring_slots< uint16_t, 65535, 13107, 3 >;
+using slots_u32     = ring_slots< uint32_t, 128, 16, 4 >;
+// The last slot starts above the largest 16-bit index.
+using slots_u32_large = ring_slots< uint32_t, 80000, 13200, 3 >;
+
+TEST_CASE_TEMPLATE(
+    "circular_buffer_memory - blocks freed in any order leave free space behind the newest one",
+    Slots,
+    slots_u8,
+    slots_u8_tail,
+    slots_u8_small,
+    slots_u8_max,
+    slots_u16,
+    slots_u16_max,
+    slots_u32,
+    slots_u32_large )
+{
+        using ring_type         = checked_ring< typename Slots::index_type, Slots::size >;
+        std::size_t const slot  = Slots::slot;
+        std::size_t const slots = Slots::size / slot;
+        std::size_t const data  = slot - ring_type::header;
+        static_assert( Slots::blocks + 1 <= Slots::size / Slots::slot );
+
+        // Header of the block allocated behind the one whose header is at `at`.
+        auto const behind = [&]( std::size_t at ) {
+                return at + 2 * slot <= Slots::size ? at + slot : 0;
+        };
+
+        // The oldest block lies in the slot `rotation`. With the last slots, the blocks behind
+        // it or the next one to allocate wrap; the slots skipped behave as the second one.
+        for ( std::size_t rotation = 0; rotation < slots; ++rotation ) {
+                if ( rotation > 1 && rotation + Slots::blocks + 1 < slots )
+                        continue;
+                for ( std::size_t count = 1; count <= Slots::blocks; ++count ) {
+                        std::vector< std::size_t > order( count );
+                        std::iota( order.begin(), order.end(), std::size_t{ 0 } );
+                        do {
+                                for ( bool const probing : { false, true } ) {
+                                        CAPTURE( rotation );
+                                        CAPTURE( to_text( order ) );
+                                        CAPTURE( probing );
+                                        ring_type ring;
+
+                                        for ( std::size_t i = 0; i < rotation; ++i )
+                                                REQUIRE(
+                                                    ring.alloc( data ) == i * slot + ring.header );
+                                        std::size_t at = rotation * slot;
+                                        REQUIRE( ring.alloc( data ) == at + ring.header );
+                                        for ( std::size_t i = 0; i < rotation; ++i )
+                                                ring.release( i * slot + ring.header );
+                                        for ( std::size_t i = 1; i < count; ++i ) {
+                                                at = behind( at );
+                                                REQUIRE( ring.alloc( data ) == at + ring.header );
+                                        }
+
+                                        free_in_order( ring, order, probing );
+                                }
+                        } while ( std::next_permutation( order.begin(), order.end() ) );
+                }
+        }
+}
+
+// Size and alignment of a block.
+struct block_shape
+{
+        std::size_t size;
+        std::size_t align;
+};
+
+TEST_CASE_TEMPLATE(
+    "circular_buffer_memory - aligned blocks freed in any order leave free space behind the "
+    "newest one",
+    Index,
+    uint8_t,
+    uint16_t,
+    uint32_t )
+{
+        using ring_type = checked_ring< Index, 250 >;
+        std::vector< std::vector< block_shape > > const sets{
+            { { 3, 1 }, { 4, 8 }, { 1, 1 }, { 8, 16 }, { 5, 64 } },
+            { { 6, 2 }, { 1, 1 }, { 9, 32 }, { 2, 4 } },
+        };
+
+        // Size of a block that goes once the first block of a set lies behind it. With the
+        // largest, the blocks of a set wrap, at another block for each index type.
+        for ( std::size_t const filler : { 0U, 7U, 215U } ) {
+                for ( auto const& shapes : sets ) {
+                        std::vector< std::size_t > order( shapes.size() );
+                        std::iota( order.begin(), order.end(), std::size_t{ 0 } );
+                        do {
+                                for ( bool const probing : { false, true } ) {
+                                        CAPTURE( filler );
+                                        CAPTURE( shapes.size() );
+                                        CAPTURE( to_text( order ) );
+                                        CAPTURE( probing );
+                                        ring_type ring;
+
+                                        if ( filler != 0 )
+                                                REQUIRE( ring.alloc( filler ) == ring.header );
+                                        for ( std::size_t i = 0; i < shapes.size(); ++i ) {
+                                                REQUIRE(
+                                                    ring.alloc( shapes[i].size, shapes[i].align ) !=
+                                                    ring.refused );
+                                                if ( filler != 0 && i == 0 )
+                                                        ring.release( ring.header );
+                                        }
+                                        if ( filler == 215 )
+                                                REQUIRE(
+                                                    ring.offset_of( ring.live.back() ) <
+                                                    ring.offset_of( ring.live.front() ) );
+
+                                        free_in_order( ring, order, probing );
+                                }
+                        } while ( std::next_permutation( order.begin(), order.end() ) );
+                }
+        }
+}
+
+TEST_CASE( "circular_buffer_memory - what a freed block gives back in front of an aligned one" )
+{
+        checked_ring< uint8_t, 200 > ring;
+
+        // In brackets, the bytes a block takes with its header.
+        CHECK( ring.alloc( 3, 1 ) == 2 );    // [0, 5)
+        CHECK( ring.alloc( 4, 8 ) == 8 );    // [6, 12)
+        CHECK( ring.alloc( 1, 1 ) == 14 );   // [12, 15)
+        CHECK( ring.alloc( 8, 16 ) == 32 );  // [30, 40)
+        CHECK( ring.alloc( 2, 2 ) == 42 );   // [40, 44)
+        CHECK( ring.alloc( 5, 64 ) == 64 );  // [62, 69)
+        CHECK( ring.alloc( 1, 4 ) == 72 );   // [70, 73)
+        CHECK( ring.alloc( 1, 32 ) == 96 );  // [94, 97)
+        CHECK( ring.used() == 97 );
+
+        // The newest block gives back its header and its data, not the padding in front of
+        // them.
+        ring.release( 96 );
+        CHECK( ring.next() == 94 );
+        CHECK( ring.used() == 94 );
+        CHECK( ring.alloc( 1, 1 ) == 96 );
+        ring.release( 96 );
+        CHECK( ring.alloc( 1, 32 ) == 96 );
+
+        // The padding comes back once the block in front of it went first.
+        ring.release( 72 );
+        ring.release( 96 );
+        CHECK( ring.next() == 70 );
+        CHECK( ring.used() == 70 );
+        CHECK( ring.alloc( 1, 1 ) == 72 );
+        ring.release( 72 );
+
+        // Free space starts at the first header freed behind [12, 15), not at 15.
+        ring.release( 42 );
+        ring.release( 32 );
+        ring.release( 64 );
+        CHECK( ring.last() == 12 );
+        CHECK( ring.next() == 30 );
+        CHECK( ring.used() == 30 );
+        CHECK( ring.alloc( 1, 1 ) == 32 );
+        ring.release( 32 );
+        CHECK( ring.alloc( 8, 16 ) == 32 );
+        ring.release( 32 );
+        CHECK( ring.next() == 30 );
+
+        // A block aligned further than the one freed there takes its padding along.
+        CHECK( ring.alloc( 5, 64 ) == 64 );
+        ring.release( 64 );
+        CHECK( ring.next() == 62 );
+        CHECK( ring.alloc( 1, 1 ) == 64 );
+        ring.release( 64 );
+        CHECK( ring.used() == 62 );
+
+        ring.release( 8 );
+        ring.release( 14 );
+        CHECK( ring.last() == 0 );
+        CHECK( ring.next() == 6 );
+        CHECK( ring.alloc( 1, 1 ) == 8 );
+        ring.release( 8 );
+        ring.release( 2 );
+        CHECK( ring.used() == 0 );
+}
+
+TEST_CASE(
+    "circular_buffer_memory - a gap marker at the buffer's start gives the wrapped blocks "
+    "back" )
+{
+        checked_ring< uint8_t, 64 > ring;
+
+        // In brackets, the bytes a block takes with its header.
+        CHECK( ring.alloc( 30 ) == 2 );   // [0, 32)
+        CHECK( ring.alloc( 20 ) == 34 );  // [32, 54)
+        ring.release( 2 );
+        CHECK( ring.alloc( 6 ) == 56 );  // [54, 62)
+        CHECK( ring.alloc( 6 ) == 2 );   // [0, 8)
+        CHECK( ring.alloc( 6 ) == 10 );  // [8, 16)
+        CHECK( ring.used() == 48 );
+
+        // [0, 8) goes while the newer [8, 16) and the older blocks at the buffer's end live.
+        ring.release( 2 );
+        CHECK( ring.used() == 48 );
+        ring.release( 10 );
+        CHECK( ring.first() == 32 );
+        CHECK( ring.last() == 54 );
+        CHECK( ring.next() == 0 );
+        CHECK( ring.used() == 32 );
+
+        // All of [0, 32) is free again.
+        CHECK( ring.alloc( 31 ) == ring.refused );
+        CHECK( ring.alloc( 30 ) == 2 );
+        CHECK( ring.used() == 64 );
+        ring.release( 2 );
+        CHECK( ring.next() == 0 );
+
+        // With [54, 62) gone, free space starts in front of the buffer's end again.
+        ring.release( 56 );
+        CHECK( ring.last() == 32 );
+        CHECK( ring.next() == 54 );
+        CHECK( ring.used() == 22 );
+        CHECK( ring.alloc( 8 ) == 56 );  // [54, 64)
+        CHECK( ring.next() == 64 );
+        CHECK( ring.alloc( 0 ) == 2 );  // [0, 2)
+        CHECK( ring.used() == 34 );
+
+        ring.release( 34 );
+        ring.release( 56 );
+        CHECK( ring.first() == 0 );
+        CHECK( ring.used() == 2 );
+        ring.release( 2 );
+        CHECK( ring.used() == 0 );
+}
+
+TEST_CASE( "circular_buffer_memory - a full ring takes a block for each one it gives back" )
+{
+        checked_ring< uint8_t, 64 > ring;
+
+        for ( std::size_t i = 0; i < 8; ++i )
+                CHECK( ring.alloc( 6 ) == 8 * i + 2 );
+        CHECK( ring.next() == 64 );
+        CHECK( ring.used() == 64 );
+        CHECK( ring.alloc( 0 ) == ring.refused );
+
+        // A block between two live ones gives nothing back.
+        ring.release( 26 );
+        CHECK( ring.used() == 64 );
+        CHECK( ring.alloc( 0 ) == ring.refused );
+
+        // The newest one gives back its slot.
+        ring.release( 58 );
+        CHECK( ring.next() == 56 );
+        CHECK( ring.used() == 56 );
+        CHECK( ring.alloc( 7 ) == ring.refused );
+        CHECK( ring.alloc( 6 ) == 58 );
+        CHECK( ring.next() == 64 );
+
+        // The oldest one makes room at the buffer's start, where the ring is full again once
+        // free space starts at the oldest block.
+        ring.release( 2 );
+        CHECK( ring.first() == 8 );
+        CHECK( ring.used() == 56 );
+        CHECK( ring.alloc( 7 ) == ring.refused );
+        CHECK( ring.alloc( 6 ) == 2 );
+        CHECK( ring.next() == 8 );
+        CHECK( ring.used() == 64 );
+        CHECK( ring.alloc( 0 ) == ring.refused );
+
+        // The same in the wrapped ring: the newest block, then the oldest.
+        ring.release( 2 );
+        CHECK( ring.next() == 0 );
+        CHECK( ring.used() == 56 );
+        CHECK( ring.alloc( 6 ) == 2 );
+        ring.release( 10 );
+        CHECK( ring.first() == 16 );
+        CHECK( ring.used() == 56 );
+        CHECK( ring.alloc( 6 ) == 10 );
+        CHECK( ring.next() == 16 );
+        CHECK( ring.used() == 64 );
+
+        // The blocks between the oldest one and the wrapped ones give nothing back until the
+        // oldest one goes.
+        for ( std::size_t const at : { 34U, 50U, 42U, 58U } )
+                ring.release( at );
+        CHECK( ring.used() == 64 );
+        CHECK( ring.alloc( 0 ) == ring.refused );
+        ring.release( 18 );
+        CHECK( ring.first() == 0 );
+        CHECK( ring.next() == 16 );
+        CHECK( ring.used() == 16 );
+        CHECK( ring.alloc( 47 ) == ring.refused );
+        CHECK( ring.alloc( 46 ) == 18 );  // [16, 64)
+        CHECK( ring.used() == 64 );
+        CHECK( ring.alloc( 0 ) == ring.refused );
+
+        ring.release( 2 );
+        ring.release( 18 );
+        ring.release( 10 );
+        CHECK( ring.used() == 0 );
+}
+
+TEST_CASE_TEMPLATE(
+    "circular_buffer_memory - a buffer as large as its index type allows",
+    Index,
+    uint8_t,
+    uint16_t )
+{
+        constexpr std::size_t size = std::numeric_limits< Index >::max();
+        using ring_type            = checked_ring< Index, size >;
+        ring_type         ring;
+        std::size_t const header = ring.header;
+        std::size_t const half   = size / 2;
+
+        // One block takes the buffer, and free space starts at npos.
+        CHECK( ring.alloc( size - header ) == header );
+        CHECK( ring.next() == ring.npos );
+        CHECK( ring.used() == size );
+        CHECK( ring.alloc( 0 ) == ring.refused );
+        ring.release( header );
+        CHECK( ring.used() == 0 );
+
+        // The ring is not empty while free space starts at npos behind a live block.
+        CHECK( ring.alloc( half - header ) == header );
+        CHECK( ring.alloc( size - half - header ) == half + header );
+        CHECK( ring.next() == ring.npos );
+        CHECK( ring.alloc( 0 ) == ring.refused );
+        ring.release( header );
+        CHECK( ring.first() == half );
+        CHECK( ring.next() == ring.npos );
+        CHECK( ring.used() == size - half );
+
+        // Blocks wrap from there and come back.
+        CHECK( ring.alloc( 10 ) == header );
+        CHECK( ring.alloc( 10 ) == 2 * header + 10 );
+        CHECK( ring.used() == size - half + 2 * ( header + 10 ) );
+        ring.release( header );
+        ring.release( 2 * header + 10 );
+        CHECK( ring.next() == 0 );
+        CHECK( ring.used() == size - half );
+        ring.release( half + header );
+        CHECK( ring.used() == 0 );
+
+        // A block without data whose header ends at npos.
+        CHECK( ring.alloc( size - 2 * header ) == header );
+        CHECK( ring.alloc( 0 ) == size );
+        CHECK( ring.last() == size - header );
+        CHECK( ring.next() == ring.npos );
+        ring.release( size );
+        CHECK( ring.next() == size - header );
+        CHECK( ring.alloc( 0 ) == size );
+        ring.release( header );
+        CHECK( ring.first() == size - header );
+        CHECK( ring.used() == header );
+        ring.release( size );
+        CHECK( ring.used() == 0 );
+}
+
+TEST_CASE_TEMPLATE(
+    "circular_buffer_memory - buffers of one header and of two",
+    Index,
+    uint8_t,
+    uint16_t,
+    uint32_t )
+{
+        static constexpr std::size_t header = 2 * sizeof( Index );
+
+        checked_ring< Index, header - 1 > too_small;
+        CHECK( too_small.alloc( 0 ) == too_small.refused );
+
+        checked_ring< Index, header > one;
+        CHECK( one.alloc( 1 ) == one.refused );
+        CHECK( one.alloc( 0 ) == header );
+        CHECK( one.used() == header );
+        CHECK( one.alloc( 0 ) == one.refused );
+        one.release( header );
+        CHECK( one.alloc( 0 ) == header );
+        one.release( header );
+        CHECK( one.used() == 0 );
+
+        // Two headers and one byte.
+        checked_ring< Index, 2 * header + 1 > ring;
+        CHECK( ring.alloc( header + 2 ) == ring.refused );
+        CHECK( ring.alloc( header + 1 ) == header );
+        CHECK( ring.used() == 2 * header + 1 );
+        CHECK( ring.alloc( 0 ) == ring.refused );
+        ring.release( header );
+
+        CHECK( ring.alloc( 1 ) == header );
+        CHECK( ring.alloc( 0 ) == 2 * header + 1 );
+        CHECK( ring.next() == 2 * header + 1 );
+        CHECK( ring.alloc( 0 ) == ring.refused );
+
+        // The header of the wrapped block ends one byte in front of the oldest block.
+        ring.release( header );
+        CHECK( ring.alloc( 0 ) == header );
+        CHECK( ring.next() == header );
+        CHECK( ring.used() == 2 * header );
+        CHECK( ring.alloc( 0 ) == ring.refused );
+
+        ring.release( 2 * header + 1 );
+        CHECK( ring.first() == 0 );
+        CHECK( ring.used() == header );
+        CHECK( ring.alloc( 2 ) == ring.refused );
+        CHECK( ring.alloc( 1 ) == 2 * header );
+        CHECK( ring.used() == 2 * header + 1 );
+        ring.release( 2 * header );
+        ring.release( header );
+        CHECK( ring.used() == 0 );
+}
+
+TEST_CASE_TEMPLATE(
+    "circular_buffer_memory - short-lived blocks behind a long-lived one get the same memory "
+    "every round",
+    Index,
+    uint8_t,
+    uint16_t,
+    uint32_t )
+{
+        using ring_type = checked_ring< Index, 128 >;
+        static constexpr std::array< block_shape, 4 > shapes{
+            { { 5, 1 }, { 12, 4 }, { 1, 1 }, { 8, 8 } } };
+        static constexpr std::size_t long_lived_size = 16;
+
+        // Allocates the first `order.size()` shapes behind a long-lived block and frees them in
+        // `order`, round after round. With `wrapping`, only the first of them fits in front of
+        // the buffer's end. With `reordering`, each round frees in the next permutation.
+        auto const run = [&]( std::vector< std::size_t > order, bool wrapping, bool reordering ) {
+                CAPTURE( to_text( order ) );
+                CAPTURE( wrapping );
+                CAPTURE( reordering );
+                ring_type   ring;
+                std::size_t long_lived = ring_type::refused;
+                if ( wrapping ) {
+                        // The long-lived block and the first short-lived one end six bytes in
+                        // front of the buffer's end.
+                        std::size_t const filler = ring.alloc(
+                            128 - 3 * ring.header - long_lived_size - shapes[0].size - 6 );
+                        long_lived = ring.alloc( long_lived_size );
+                        ring.release( filler );
+                } else {
+                        long_lived = ring.alloc( long_lived_size, 8 );
+                }
+                REQUIRE( long_lived != ring.refused );
+                std::size_t const used = ring.used();
+
+                std::vector< std::size_t > first_round;
+                int const                  rounds = reordering ? 50 : 10;
+                for ( int round = 0; round < rounds; ++round ) {
+                        CAPTURE( round );
+                        std::vector< std::size_t > at;
+                        for ( std::size_t i = 0; i < order.size(); ++i )
+                                at.push_back( ring.alloc( shapes[i].size, shapes[i].align ) );
+                        if ( round == 0 ) {
+                                first_round = at;
+                                REQUIRE( std::ranges::count( at, ring.refused ) == 0 );
+                                REQUIRE( at[0] > long_lived );
+                                REQUIRE( ( at[1] < long_lived ) == wrapping );
+                        }
+                        REQUIRE( at == first_round );
+                        for ( std::size_t const i : order )
+                                ring.release( at[i] );
+                        REQUIRE( ring.used() == used );
+                        if ( reordering )
+                                std::next_permutation( order.begin(), order.end() );
+                }
+        };
+
+        for ( bool const wrapping : { false, true } ) {
+                for ( std::size_t count = 2; count <= shapes.size(); ++count ) {
+                        std::vector< std::size_t > order( count );
+                        std::iota( order.begin(), order.end(), std::size_t{ 0 } );
+                        run( order, wrapping, true );
+                        do {
+                                run( order, wrapping, false );
+                        } while ( std::next_permutation( order.begin(), order.end() ) );
+                }
+        }
+}
+
+TEST_CASE(
+    "circular_buffer_memory - queue nodes handled in any order behind a kept one leave "
+    "no gap" )
+{
+        // One consumer keeps its node for good. Three more take the oldest queued node each
+        // and give the nodes back in any order while the producer queues the rest of a burst.
+        constexpr int burst_size = 8;
+        using ring_type          = checked_ring< uint16_t, 512 >;
+        ring_type         ring;
+        std::minstd_rand  rng{ 7 };
+        std::size_t const kept = ring.alloc( 24, 4 );
+        REQUIRE( kept != ring.refused );
+        std::size_t const used = ring.used();
+
+        for ( int burst = 0; burst < 300; ++burst ) {
+                CAPTURE( burst );
+                std::deque< std::size_t >  queued;
+                std::vector< std::size_t > handled;
+                int                        to_queue = burst_size;
+                while ( to_queue > 0 || !queued.empty() || !handled.empty() ) {
+                        switch ( rng() % 3 ) {
+                        case 0:
+                                if ( to_queue == 0 )
+                                        break;
+                                queued.push_back( ring.alloc( 8 + rng() % 17, 4 ) );
+                                REQUIRE( queued.back() != ring.refused );
+                                --to_queue;
+                                break;
+                        case 1:
+                                if ( handled.size() == 3 || queued.empty() )
+                                        break;
+                                handled.push_back( queued.front() );
+                                queued.pop_front();
+                                break;
+                        default: {
+                                if ( handled.empty() )
+                                        break;
+                                auto const it = handled.begin() + static_cast< std::ptrdiff_t >(
+                                                                      rng() % handled.size() );
+                                ring.release( *it );
+                                handled.erase( it );
+                                break;
+                        }
+                        }
+                }
+                REQUIRE( ring.last() == kept - ring.header );
+                REQUIRE( ring.used() == used );
+        }
+        ring.release( kept );
+        CHECK( ring.used() == 0 );
+}
+
+TEST_CASE(
+    "circular_buffer_memory - nodes given back within a bounded number of allocations "
+    "never exhaust the ring" )
+{
+        // No node outlives `window` allocations, its own included, so at most `window` nodes
+        // and the tail left over at a wrap lie between the oldest live node and free space. A
+        // buffer of two nodes more always has room for the next one, behind the newest node or
+        // at its start.
+        constexpr std::size_t window   = 12;
+        constexpr std::size_t max_node = 24;
+        constexpr std::size_t align    = 4;
+        // Bytes that hold any node with its header and the padding in front of it.
+        constexpr std::size_t node_room = 32;
+        using ring_type                 = checked_ring< uint16_t, ( window + 2 ) * node_room >;
+        static_assert( ring_type::header + max_node + align - 1 <= node_room );
+        ring_type        ring;
+        std::minstd_rand rng{ 11 };
+        int              forced = 0;
+
+        // Three consumers take the oldest queued node each and give them back in any order.
+        std::deque< std::size_t >  queued;
+        std::vector< std::size_t > handled;
+        for ( int step = 0; step < 5000; ++step ) {
+                CAPTURE( step );
+                while ( !ring.live.empty() &&
+                        static_cast< std::size_t >( ring.next_id - ring.live.front().id ) >=
+                            window ) {
+                        std::size_t const oldest = ring.offset_of( ring.live.front() );
+                        std::erase( queued, oldest );
+                        std::erase( handled, oldest );
+                        ring.release( oldest );
+                        ++forced;
+                }
+
+                queued.push_back( ring.alloc( 8 + rng() % ( max_node - 7 ), align ) );
+                REQUIRE( queued.back() != ring.refused );
+                CHECK( ring.used() <= ( window + 1 ) * node_room );
+
+                while ( handled.size() < 3 && !queued.empty() ) {
+                        handled.push_back( queued.front() );
+                        queued.pop_front();
+                }
+                for ( auto done = rng() % 3; done > 0 && !handled.empty(); --done ) {
+                        auto const it = handled.begin() +
+                                        static_cast< std::ptrdiff_t >( rng() % handled.size() );
+                        ring.release( *it );
+                        handled.erase( it );
+                }
+        }
+        CHECK( forced > 0 );
+}
+
+// Memory for coroutine frames that records the frames it hands out and takes back.
+struct frame_log_memory
+{
+        circular_buffer_memory< uint16_t, noop_base >& mem;
+        std::vector< void* >                           allocated{};
+        std::vector< void* >                           freed{};
+        int                                            refused = 0;
+
+        void* allocate( std::size_t bytes, std::size_t align )
+        {
+                void* p = mem.allocate( bytes, align );
+                if ( !p )
+                        ++refused;
+                allocated.push_back( p );
+                return p;
+        }
+
+        void deallocate( void* p, std::size_t bytes, std::size_t align )
+        {
+                freed.push_back( p );
+                mem.deallocate( p, bytes, align );
+        }
+};
+
+// What one round of frame_ring_parent() saw: the frames of its children in the order they were
+// allocated and in the order they were freed, and the bytes in use once they are gone.
+struct frame_ring_round
+{
+        std::vector< void* > allocated;
+        std::vector< void* > freed;
+        std::size_t          used;
+};
+
+static task< void > frame_ring_child( task_ctx&, int ticks )
+{
+        for ( int i = 0; i < ticks; ++i )
+                co_await suspend;
+}
+
+// Each round awaits three children, of which another one finishes first each time. Their
+// frames are allocated in the order a, b, c; with `reversed`, when_any() gets them as c, b, a.
+static task< void > frame_ring_parent(
+    task_ctx&                        ctx,
+    frame_log_memory&                mem,
+    int                              rounds,
+    bool                             reversed,
+    std::vector< frame_ring_round >& seen )
+{
+        for ( int i = 0; i < rounds; ++i ) {
+                mem.allocated.clear();
+                mem.freed.clear();
+                auto a = frame_ring_child( ctx, 1 + i % 3 );
+                auto b = frame_ring_child( ctx, 1 + ( i + 1 ) % 3 );
+                auto c = frame_ring_child( ctx, 1 + ( i + 2 ) % 3 );
+                if ( reversed )
+                        co_await when_any( std::move( c ), std::move( b ), std::move( a ) );
+                else
+                        co_await when_any( std::move( a ), std::move( b ), std::move( c ) );
+                seen.push_back( { mem.allocated, mem.freed, mem.mem.used_bytes() } );
+        }
+}
+
+TEST_CASE(
+    "circular_buffer_memory - frames of child tasks behind their parent's frame get the "
+    "same memory every round" )
+{
+        constexpr int rounds       = 300;
+        bool          out_of_order = false;
+        for ( bool const reversed : { false, true } ) {
+                CAPTURE( reversed );
+                std::array< uint8_t, 4096 >                   buffer;
+                circular_buffer_memory< uint16_t, noop_base > ring{ std::span{ buffer } };
+                frame_log_memory                              mem{ .mem = ring };
+                task_ctx                                      ctx{ mem };
+                std::vector< frame_ring_round >               seen;
+
+                auto op = frame_ring_parent( ctx, mem, rounds, reversed, seen )
+                              .connect( _dummy_receiver{} );
+                op.start();
+                for ( int i = 0; i < 100 * rounds && std::ssize( seen ) < rounds; ++i )
+                        ctx.core.run_once();
+
+                // A frame that the ring refuses ends the parent with an error.
+                CHECK( mem.refused == 0 );
+                REQUIRE( std::ssize( seen ) == rounds );
+                REQUIRE( seen.front().allocated.size() == 3 );
+                for ( auto const& round : seen ) {
+                        CHECK( round.allocated == seen.front().allocated );
+                        CHECK( round.freed.size() == 3 );
+                        CHECK( round.used == seen.front().used );
+                        out_of_order = out_of_order || !std::equal(
+                                                           round.freed.begin(),
+                                                           round.freed.end(),
+                                                           round.allocated.rbegin(),
+                                                           round.allocated.rend() );
+                }
+        }
+        // Frames that always went newest first would get the same memory from any allocator.
+        CHECK( out_of_order );
+}
+
+// A run of random calls: sizes up to `max_block`, alignments up to `max_align`.
+template <
+    typename IndexType,
+    std::size_t Size,
+    std::size_t MaxBlock,
+    std::size_t MaxAlign,
+    unsigned    Seed,
+    int         Steps >
+struct random_run
+{
+        using index_type = IndexType;
+
+        static constexpr std::size_t size      = Size;
+        static constexpr std::size_t max_block = MaxBlock;
+        static constexpr std::size_t max_align = MaxAlign;
+        static constexpr unsigned    seed      = Seed;
+        static constexpr int         steps     = Steps;
+};
+
+using random_u8_tiny   = random_run< uint8_t, 12, 4, 2, 1, 4000 >;
+using random_u8_small  = random_run< uint8_t, 48, 10, 8, 2, 6000 >;
+using random_u8_max    = random_run< uint8_t, 255, 40, 64, 3, 8000 >;
+using random_u16       = random_run< uint16_t, 512, 40, 16, 42, 10000 >;
+using random_u16_max   = random_run< uint16_t, 65535, 4000, 64, 5, 1200 >;
+using random_u32       = random_run< uint32_t, 512, 40, 16, 6, 6000 >;
+using random_u32_large = random_run< uint32_t, 80000, 4000, 64, 7, 1200 >;
+
+TEST_CASE_TEMPLATE(
+    "circular_buffer_memory - random allocations and frees keep the ring consistent",
+    Run,
+    random_u8_tiny,
+    random_u8_small,
+    random_u8_max,
+    random_u16,
+    random_u16_max,
+    random_u32,
+    random_u32_large )
+{
+        using ring_type = checked_ring< typename Run::index_type, Run::size >;
+        static_assert( Run::max_align <= ring_type::max_align );
+        ring_type        ring;
+        std::minstd_rand rng{ Run::seed };
+
+        // The ring fills until it refuses requests, then drains to none or to a few blocks.
+        bool        growing   = true;
+        std::size_t low_water = 0;
+        int         refusals = 0, wraps = 0, drains = 0;
+        for ( int step = 0; step < Run::steps; ++step ) {
+                CAPTURE( step );
+                if ( ring.live.empty() || rng() % 4 < ( growing ? 3U : 1U ) ) {
+                        // Half of the blocks are small ones.
+                        std::size_t const limit =
+                            rng() % 2 == 0 ? Run::max_block : Run::max_block / 8;
+                        std::size_t const size  = rng() % ( limit + 1 );
+                        std::size_t const align = std::size_t{ 1 }
+                                                  << ( rng() % std::bit_width( Run::max_align ) );
+                        std::size_t const newest =
+                            ring.live.empty() ? 0 : ring.offset_of( ring.live.back() );
+                        std::size_t const at = ring.alloc( size, align );
+                        if ( at == ring.refused ) {
+                                ++refusals;
+                                if ( rng() % 4 == 0 ) {
+                                        growing   = false;
+                                        low_water = rng() % 2 == 0 ? 0 : 1 + rng() % 3;
+                                }
+                        } else if ( at < newest ) {
+                                ++wraps;
+                        }
+                } else {
+                        std::size_t i = rng() % ring.live.size();
+                        switch ( rng() % 3 ) {
+                        case 0:
+                                i = 0;
+                                break;
+                        case 1:
+                                i = ring.live.size() - 1;
+                                break;
+                        default:
+                                break;
+                        }
+                        ring.release( ring.offset_of( ring.live[i] ) );
+                        if ( ring.live.empty() )
+                                ++drains;
+                        if ( ring.live.size() <= low_water )
+                                growing = true;
+                }
+        }
+        CHECK( refusals > 0 );
+        CHECK( wraps > 0 );
+        CHECK( drains > 0 );
+}
 
 TEST_CASE( "circular_buffer_memory stress test" )
 {

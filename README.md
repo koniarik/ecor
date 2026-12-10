@@ -1422,8 +1422,9 @@ void basic_queue()
 
 A `circular_buffer_memory` suits a queue drained by `pop()` or by one pump: the queue allocates at
 the tail and frees at the head, the order that resource reclaims without fragmenting. With several
-pumps, or a pump beside `pop()`, nodes are freed as each handler finishes, and the ring reclaims
-space only up to the oldest node still held.
+pumps, or a pump beside `pop()`, nodes are freed as each handler finishes, and the space of a node
+freed between two held ones is reused only once every older node, or every newer one, has been
+freed.
 
 ### Configuration
 
