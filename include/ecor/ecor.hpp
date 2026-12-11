@@ -6761,6 +6761,9 @@ struct _queue_core_base : _queue_close_base< _queue_core_base< Closeable >, Clos
         }
 
         /// Hand the oldest item to `c` if there is one. Returns false when the queue is empty.
+        /// `Serve` may be false only for a queue on which nothing waits for an item to leave: no
+        /// producer can park and it cannot close.
+        template < bool Serve >
         bool _take_into( _queue_waiter& c )
         {
                 if ( _items.empty() )
@@ -6768,7 +6771,8 @@ struct _queue_core_base : _queue_close_base< _queue_core_base< Closeable >, Clos
                 auto& n = _items.take_front();
                 --_count;
                 c._receive( n );
-                _service();
+                if constexpr ( Serve )
+                        _service();
                 return true;
         }
 
@@ -7071,9 +7075,9 @@ private:
 
 template < typename Q, typename R >
 using _queue_push_op_base_of = _queue_push_op_base<
-    typename Q::_core_t,
-    Q::_plain,
-    Q::_all_vtables,
+    typename Q::_traits::core_t,
+    Q::_traits::plain,
+    Q::_traits::all_vtables,
     _queue_producer_stoppable< Q, R >,
     R >;
 
@@ -7085,7 +7089,7 @@ struct _queue_push_op final : _queue_push_op_base_of< Q, R >
             std::is_nothrow_move_constructible_v< R > && std::is_nothrow_move_constructible_v< T > )
           : _queue_push_op_base_of< Q, R >(
                 q._core,
-                Q::template _desc_of< T >,
+                Q::_traits::template desc_of< T >,
                 std::addressof( _val ),
                 std::move( r ) )
           , _val( std::move( val ) )
@@ -7101,7 +7105,7 @@ template < typename Q, typename T >
 struct _queue_push_sender
 {
         using sender_concept        = sender_t;
-        using completion_signatures = typename Q::_push_completions_t;
+        using completion_signatures = typename Q::_traits::push_completions_t;
 
         Q* _q;
         T  _val;
@@ -7156,7 +7160,7 @@ inline constexpr _queue_call_vtable_t< Sigs > _queue_call_vtable_of{ _tag< R >{}
 
 template < typename Q, typename R >
 concept _queue_call_stoppable =
-    _sigs_contains_set_stopped< typename Q::_call_sigs_t > && _queue_stoppable< R >;
+    _sigs_contains_set_stopped< typename Q::_traits::call_sigs_t > && _queue_stoppable< R >;
 
 /// Everything of `async_queue::push_and_wait()`'s operation state but the receiver; it is the
 /// queue node.
@@ -7265,8 +7269,8 @@ private:
 
 template < typename Q, typename R >
 using _queue_call_op_of = _queue_call_op<
-    typename Q::_core_t::_base_t,
-    typename Q::_call_sigs_t,
+    typename Q::_traits::core_t::_base_t,
+    typename Q::_traits::call_sigs_t,
     _queue_call_stoppable< Q, R >,
     R >;
 
@@ -7276,7 +7280,7 @@ template < typename Q, typename T >
 struct _queue_call_sender
 {
         using sender_concept        = sender_t;
-        using completion_signatures = typename Q::_call_sigs_t;
+        using completion_signatures = typename Q::_traits::call_sigs_t;
 
         Q* _q;
         T* _src;
@@ -7288,7 +7292,11 @@ struct _queue_call_sender
                 static_assert(
                     _receiver_for_impl< R, completion_signatures >::value,
                     "Receiver does not satisfy the requirements for push_and_wait()'s completion signatures" );
-                return { _q->_core, Q::template _call_desc_of< T >, _src, std::move( receiver ) };
+                return {
+                    _q->_core,
+                    Q::_traits::template call_desc_of< T >,
+                    _src,
+                    std::move( receiver ) };
         }
 };
 
@@ -7418,7 +7426,8 @@ struct _queue_pop_op_base
         /// When true, the receiver may already have completed and destroyed this object.
         [[nodiscard]] bool _start( auto&& token )
         {
-                if ( _core._take_into( *this ) )
+                // Queues that differ in `push_api` share this base, so it always serves.
+                if ( _core.template _take_into< true >( *this ) )
                         return true;
                 if constexpr ( _closeable )
                         if ( _core._is_closed() )
@@ -7481,8 +7490,8 @@ private:
 
 template < typename Q, typename R >
 using _queue_pop_op_base_of = _queue_pop_op_base<
-    typename Q::_core_t,
-    typename Q::_call_sigs_t,
+    typename Q::_traits::core_t,
+    typename Q::_traits::call_sigs_t,
     _queue_consumer_stoppable< Q, R > >;
 
 /// Operation state of `async_queue::pop()`, and of `pop_value()` with `Owned`.
@@ -7537,8 +7546,8 @@ struct _queue_pop_sender
         using sender_concept        = sender_t;
         using completion_signatures = std::conditional_t<
             Owned,
-            typename Q::_pop_value_completions_t,
-            typename Q::_pop_completions_t >;
+            typename Q::_traits::pop_value_completions_t,
+            typename Q::_traits::pop_completions_t >;
 
         Q* _q;
 
@@ -7570,7 +7579,7 @@ struct _queue_value_type_base< false, V >
 /// The queue `Q` delivers `U` as one of its element types: `U` is one, or with `derived_elements`
 /// derives from exactly one.
 template < typename Q, typename U >
-concept _queue_accepts = !std::is_void_v< typename Q::template _slot_t< U > >;
+concept _queue_accepts = !std::is_void_v< typename Q::_traits::template slot_t< U > >;
 
 /// `U` can be pushed by value into the queue `Q`: it is accepted, nothrow move constructible and
 /// admitted by `trivially_copyable_only`, its node fits the descriptor, and for a derived `U` its
@@ -7580,9 +7589,127 @@ concept _queue_pushable = _queue_accepts< Q, U > && std::is_nothrow_move_constru
                           _queue_admits< typename Q::config_type, U > &&
                           sizeof( _queue_node_of< U > ) <= std::numeric_limits< uint16_t >::max() &&
                           alignof( _queue_node_of< U > ) <= std::numeric_limits< uint8_t >::max() &&
-                          ( std::same_as< U, typename Q::template _slot_t< U > > ||
-                            ( _base_at_start< typename Q::template _slot_t< U >, U > &&
-                              (!Q::_all_vtables || _queue_needs_vtable< U >) ) );
+                          ( std::same_as< U, typename Q::_traits::template slot_t< U > > ||
+                            ( _base_at_start< typename Q::_traits::template slot_t< U >, U > &&
+                              (!Q::_traits::all_vtables || _queue_needs_vtable< U >) ) );
+
+/// What an `async_queue< CFG, Ts... >` derives at compile time from its configuration and its
+/// element types, and where both are validated.
+template < queue_config CFG, typename... Ts >
+struct _queue_traits
+{
+        static_assert( sizeof...( Ts ) > 0, "async_queue requires at least one element type" );
+        static_assert(
+            _all_distinct< Ts... >::value,
+            "async_queue element types must be pairwise distinct" );
+        static_assert(
+            ( ( _queue_cfg_derived_elements< CFG > ||
+                std::is_nothrow_move_constructible_v< Ts > ) &&
+              ... ),
+            "async_queue element types must be nothrow move constructible" );
+        static_assert(
+            !_queue_cfg_derived_elements< CFG > || _none_derived_from_another< Ts... >,
+            "with derived_elements no async_queue element type may derive from another" );
+        static_assert(
+            _queue_admits< CFG, Ts... >,
+            "async_queue element types must be trivially copyable; set "
+            "trivially_copyable_only = false in the queue configuration to admit others" );
+
+        // Limits imposed by the narrowed fields of `_queue_node_desc`.
+        static_assert(
+            sizeof...( Ts ) <= std::numeric_limits< uint8_t >::max(),
+            "every async_queue element type's index must be below the uint8_t maximum" );
+        static_assert(
+            ( _queue_node_size_fits< CFG, Ts > && ... ),
+            "async_queue element types must be smaller than 64 KiB" );
+        static_assert(
+            ( _queue_node_align_fits< CFG, Ts > && ... ),
+            "async_queue element types must have an alignment of 255 or less" );
+
+        using variant_t = inplace_variant< Ts... >;
+
+        using call_sigs_t = typename CFG::push_and_wait_signatures;
+
+        /// True when the queue has `push_and_wait()`.
+        static constexpr bool call = !std::same_as< call_sigs_t, ecor::completion_signatures<> >;
+
+        static_assert(
+            !call || _queue_call_sigs< call_sigs_t >::basic,
+            "push_and_wait_signatures must hold only set_value_t, set_error_t and set_stopped_t "
+            "signatures" );
+        static_assert(
+            !call || _queue_call_sigs< call_sigs_t >::values == 1,
+            "push_and_wait_signatures must hold exactly one set_value_t signature" );
+        static_assert(
+            !call || _queue_call_sigs< call_sigs_t >::at_most_one_argument,
+            "the set_value_t signature of push_and_wait_signatures must take at most one argument" );
+        static_assert(
+            !call || _queue_call_sigs< call_sigs_t >::stopped <= 1,
+            "push_and_wait_signatures must hold at most one set_stopped_t()" );
+        static_assert(
+            !call || !CFG::is_closeable || _queue_call_sigs< call_sigs_t >::stopped == 1,
+            "a closeable queue's push_and_wait_signatures must hold set_stopped_t(): a call started "
+            "after close() completes with it" );
+
+        /// True when taking an element can complete a `push_and_wait()` call: the queue has
+        /// none, or their `set_value_t` signature takes no argument.
+        static constexpr bool takes_calls = !call || _queue_call_sigs< call_sigs_t >::nullary;
+
+        using core_t = _queue_core< typename CFG::mem_type, CFG::is_closeable >;
+
+        static constexpr bool derived = _queue_cfg_derived_elements< CFG >;
+
+        /// True when something may wait for an item to leave the queue: a producer parked for
+        /// its memory, or a pending `close()`.
+        static constexpr bool serves_takes =
+            CFG::push_api != async_queue_api::try_only || CFG::is_closeable;
+
+        /// True when no pushed type has a vtable: every element type is trivially copyable and
+        /// the queue admits no derived types.
+        static constexpr bool plain = !derived && ( !_queue_needs_vtable< Ts > && ... );
+
+        /// True when every element type has a vtable: none is trivially copyable.
+        static constexpr bool all_vtables = ( _queue_needs_vtable< Ts > && ... );
+
+        /// Position of the element type that a pushed `U` is delivered as.
+        template < typename U >
+        static constexpr std::size_t slot_index = _match_index< derived, U, Ts... >;
+
+        template < typename U >
+        using slot_t = std::tuple_element_t< slot_index< U >, std::tuple< Ts..., void > >;
+
+        /// Descriptor of the node that carries a `T`.
+        template < typename T >
+        static constexpr _queue_node_desc const& desc_of =
+            _queue_node_desc_of< T, slot_index< T > >;
+
+        /// Descriptor of the call that carries a `T`.
+        template < typename T >
+        static constexpr _queue_desc_head const& call_desc_of =
+            _queue_call_desc_of< T, slot_index< T > >;
+
+        /// Whether the element type at each index has a vtable.
+        static constexpr bool typed_at[] = { _queue_needs_vtable< Ts >... };
+
+        /// `set_stopped()` is reachable when the waiter kind can be cancelled, or when
+        /// `close()` can stop it. When neither holds the signature is omitted rather than
+        /// promising a completion that can never happen.
+        template < bool Stoppable >
+        using stopped_sigs_t = std::conditional_t<
+            Stoppable || CFG::is_closeable,
+            ecor::completion_signatures< set_stopped_t() >,
+            ecor::completion_signatures<> >;
+
+        using pop_completions_t = _sigs_concat_t<
+            ecor::completion_signatures< set_value_t( Ts& )... >,
+            stopped_sigs_t< CFG::pop_api == async_queue_api::cancellable > >;
+        using pop_value_completions_t = _sigs_concat_t<
+            ecor::completion_signatures< set_value_t( Ts )... >,
+            stopped_sigs_t< CFG::pop_api == async_queue_api::cancellable > >;
+        using push_completions_t = _sigs_concat_t<
+            ecor::completion_signatures< set_value_t() >,
+            stopped_sigs_t< CFG::push_api == async_queue_api::cancellable > >;
+};
 
 /// Asynchronous queue holding values of any of the types `Ts...` in a single FIFO order.
 /// `CFG` is a compile-time configuration satisfying `queue_config`; see `queue_default_cfg`.
@@ -7619,170 +7746,12 @@ template < queue_config CFG, typename... Ts >
 struct async_queue
   : _queue_value_type_base< !_queue_cfg_derived_elements< CFG >, inplace_variant< Ts... > >
 {
-        static_assert( sizeof...( Ts ) > 0, "async_queue requires at least one element type" );
-        static_assert(
-            _all_distinct< Ts... >::value,
-            "async_queue element types must be pairwise distinct" );
-        static_assert(
-            ( ( _queue_cfg_derived_elements< CFG > ||
-                std::is_nothrow_move_constructible_v< Ts > ) &&
-              ... ),
-            "async_queue element types must be nothrow move constructible" );
-        static_assert(
-            !_queue_cfg_derived_elements< CFG > || _none_derived_from_another< Ts... >,
-            "with derived_elements no async_queue element type may derive from another" );
-        static_assert(
-            _queue_admits< CFG, Ts... >,
-            "async_queue element types must be trivially copyable; set "
-            "trivially_copyable_only = false in the queue configuration to admit others" );
-
-        // Limits imposed by the narrowed fields of `_queue_node_desc`.
-        static_assert(
-            sizeof...( Ts ) <= std::numeric_limits< uint8_t >::max(),
-            "every async_queue element type's index must be below the uint8_t maximum" );
-        static_assert(
-            ( _queue_node_size_fits< CFG, Ts > && ... ),
-            "async_queue element types must be smaller than 64 KiB" );
-        static_assert(
-            ( _queue_node_align_fits< CFG, Ts > && ... ),
-            "async_queue element types must have an alignment of 255 or less" );
-
         /// Configuration this queue was instantiated with.
         using config_type = CFG;
         /// Memory resource that queue nodes are allocated from.
-        using mem_type   = typename CFG::mem_type;
-        using _variant_t = inplace_variant< Ts... >;
-
-        using _call_sigs_t = typename CFG::push_and_wait_signatures;
-
-        static constexpr bool _call = !std::same_as< _call_sigs_t, ecor::completion_signatures<> >;
-
-        /// Vtable of a call's operation state, as `_queue_call_node::_vt` points at it.
-        using _call_vtable_t = _queue_call_vtable_t< _call_sigs_t >;
-
-        static_assert(
-            !_call || _queue_call_sigs< _call_sigs_t >::basic,
-            "push_and_wait_signatures must hold only set_value_t, set_error_t and set_stopped_t "
-            "signatures" );
-        static_assert(
-            !_call || _queue_call_sigs< _call_sigs_t >::values == 1,
-            "push_and_wait_signatures must hold exactly one set_value_t signature" );
-        static_assert(
-            !_call || _queue_call_sigs< _call_sigs_t >::at_most_one_argument,
-            "the set_value_t signature of push_and_wait_signatures must take at most one argument" );
-        static_assert(
-            !_call || _queue_call_sigs< _call_sigs_t >::stopped <= 1,
-            "push_and_wait_signatures must hold at most one set_stopped_t()" );
-        static_assert(
-            !_call || !CFG::is_closeable || _queue_call_sigs< _call_sigs_t >::stopped == 1,
-            "a closeable queue's push_and_wait_signatures must hold set_stopped_t(): a call started "
-            "after close() completes with it" );
-
-        using _core_t = _queue_core< mem_type, CFG::is_closeable >;
-
-        static constexpr bool _derived = _queue_cfg_derived_elements< CFG >;
-
-        /// True when no pushed type has a vtable: every element type is trivially copyable and
-        /// the queue admits no derived types.
-        static constexpr bool _plain = !_derived && ( !_queue_needs_vtable< Ts > && ... );
-
-        /// True when every element type has a vtable: none is trivially copyable.
-        static constexpr bool _all_vtables = ( _queue_needs_vtable< Ts > && ... );
-
-        /// Position of the element type that a pushed `U` is delivered as.
-        template < typename U >
-        static constexpr std::size_t _slot_index = _match_index< _derived, U, Ts... >;
-
-        template < typename U >
-        using _slot_t = std::tuple_element_t< _slot_index< U >, std::tuple< Ts..., void > >;
-
-        /// Descriptor of the node that carries a `T`.
-        template < typename T >
-        static constexpr _queue_node_desc const& _desc_of =
-            _queue_node_desc_of< T, _slot_index< T > >;
-
-        /// Descriptor of the call that carries a `T`.
-        template < typename T >
-        static constexpr _queue_desc_head const& _call_desc_of =
-            _queue_call_desc_of< T, _slot_index< T > >;
-
-        [[nodiscard]] ECOR_FORCE_INLINE static void* _payload( _queue_node& n ) noexcept
-        {
-                return _queue_payload< _call >( n );
-        }
-
-        template < typename Op >
-        static constexpr typename Op::_base::_row_t _pop_rows_stopping[] = {
-            Op::_stopped_row(),
-            &Op::template _value_row< Ts >... };
-
-        template < typename Op >
-        static constexpr
-            typename Op::_base::_row_t _pop_rows_values[] = { &Op::template _value_row< Ts >... };
-
-        /// The rows of the pop operation `Op`: its `set_stopped()` when it can stop, then its
-        /// `set_value()` for each element type.
-        template < typename Op >
-        static constexpr typename Op::_base::_row_t const* _pop_rows() noexcept
-        {
-                if constexpr ( Op::_base::_stops )
-                        return _pop_rows_stopping< Op >;
-                else
-                        return _pop_rows_values< Op >;
-        }
-
-        static constexpr bool _typed_at[] = { _queue_needs_vtable< Ts >... };
-
-        /// Move the payload of the detached node `n` into `dst`, which must be empty: moved by
-        /// its type when that is not trivially copyable, byte-wise otherwise. Decided at compile
-        /// time unless the queue mixes both kinds of element type.
-        ECOR_FORCE_INLINE static void _take( _queue_node& n, _variant_t& dst )
-                requires( !_derived )
-        {
-                _queue_desc_head const& d   = *n._desc;
-                void*                   src = _payload( n );
-                if constexpr ( _plain )
-                        dst._emplace_bytes( d.index, src, d.payload );
-                else if ( _all_vtables || _typed_at[d.index] ) {
-                        _variant_t::_visit_at( d.index, src, [&]< typename T >( T& e ) {
-                                if constexpr ( _queue_needs_vtable< T > )
-                                        ::new ( dst._data() ) T( std::move( e ) );
-                        } );
-                        dst._mark( d.index );
-                } else
-                        dst._emplace_bytes( d.index, src, d.payload );
-        }
-
-        void _release( _queue_node& n )
-        {
-                _queue_release< _call_sigs_t >( _core, n );
-        }
-
-        /// Release the item `n`, kept out of the queue by a consumer, and serve the producers
-        /// waiting for its memory.
-        void _release_kept( _queue_node& n )
-        {
-                _core.template _release_kept< CFG::push_api != async_queue_api::try_only >( n );
-        }
-
-        /// `set_stopped()` is reachable when the waiter kind can be cancelled, or when
-        /// `close()` can stop it. When neither holds the signature is omitted rather than
-        /// promising a completion that can never happen.
-        template < bool Stoppable >
-        using _stopped_sigs_t = std::conditional_t<
-            Stoppable || CFG::is_closeable,
-            ecor::completion_signatures< set_stopped_t() >,
-            ecor::completion_signatures<> >;
-
-        using _pop_completions_t = _sigs_concat_t<
-            ecor::completion_signatures< set_value_t( Ts& )... >,
-            _stopped_sigs_t< CFG::pop_api == async_queue_api::cancellable > >;
-        using _pop_value_completions_t = _sigs_concat_t<
-            ecor::completion_signatures< set_value_t( Ts )... >,
-            _stopped_sigs_t< CFG::pop_api == async_queue_api::cancellable > >;
-        using _push_completions_t = _sigs_concat_t<
-            ecor::completion_signatures< set_value_t() >,
-            _stopped_sigs_t< CFG::push_api == async_queue_api::cancellable > >;
+        using mem_type = typename CFG::mem_type;
+        /// Compile-time facts about this queue; its instantiation validates `CFG` and `Ts...`.
+        using _traits = _queue_traits< CFG, Ts... >;
 
         /// Construct a queue drawing node memory from `mem`, which must outlive the queue.
         explicit async_queue( mem_type& mem ) noexcept
@@ -7852,7 +7821,7 @@ struct async_queue
                 template < typename T >
                         requires( _queue_pushable< async_queue, T > )
                 push_bundle( T&& val ) noexcept
-                  : _desc( &async_queue::template _desc_of< T > )
+                  : _desc( &_traits::template desc_of< T > )
                   , _src( std::addressof( val ) )
                 {
                 }
@@ -7896,9 +7865,9 @@ struct async_queue
         /// outlives a call that is still queued.
         template < typename T >
                 requires( _queue_accepts< async_queue, T > )
-        [[nodiscard]] _queue_call_sender< async_queue, _slot_t< T > >
+        [[nodiscard]] _queue_call_sender< async_queue, typename _traits::template slot_t< T > >
         push_and_wait( T& ev ) noexcept
-                requires( _call )
+                requires( _traits::call )
         {
                 return { this, std::addressof( ev ) };
         }
@@ -7907,17 +7876,18 @@ struct async_queue
         /// empty. The node is released before the value is returned, so holding the result
         /// across a suspension point does not pin the memory resource. A `push_and_wait()` call
         /// taken this way completes with `set_value()` before this returns.
-        [[nodiscard]] _variant_t try_pop()
-                requires( !_derived && ( !_call || _queue_call_sigs< _call_sigs_t >::nullary ) )
+        [[nodiscard]] typename _traits::variant_t try_pop()
+                requires( !_traits::derived && _traits::takes_calls )
         {
-                _variant_t v;
+                typename _traits::variant_t v;
                 if ( _core._items.empty() )
                         return v;
                 auto& n = _core._items.take_front();
                 --_core._count;
                 _take( n, v );
                 _release( n );
-                _core._service();
+                if constexpr ( _traits::serves_takes )
+                        _core._service();
                 return v;
         }
 
@@ -7926,9 +7896,7 @@ struct async_queue
         /// `set_stopped()`. A `push_and_wait()` call taken this way completes with `set_value()`
         /// once the receiver returns.
         [[nodiscard]] _queue_pop_sender< async_queue, false > pop() noexcept
-                requires(
-                    CFG::pop_api != async_queue_api::try_only &&
-                    ( !_call || _queue_call_sigs< _call_sigs_t >::nullary ) )
+                requires( CFG::pop_api != async_queue_api::try_only && _traits::takes_calls )
         {
                 return { this };
         }
@@ -7936,8 +7904,8 @@ struct async_queue
         /// As `pop()`, but the receiver takes ownership of the item: `set_value(T)`.
         [[nodiscard]] _queue_pop_sender< async_queue, true > pop_value() noexcept
                 requires(
-                    !_derived && CFG::pop_api != async_queue_api::try_only &&
-                    ( !_call || _queue_call_sigs< _call_sigs_t >::nullary ) )
+                    !_traits::derived && CFG::pop_api != async_queue_api::try_only &&
+                    _traits::takes_calls )
         {
                 return { this };
         }
@@ -7945,11 +7913,68 @@ struct async_queue
         /// Stop accepting new values and return a sender that completes once the queue is
         /// drained. Parked producers are stopped immediately; items already queued are still
         /// delivered; parked consumers are stopped once nothing is left.
-        _queue_close_sender< typename _core_t::_base_t > close()
+        _queue_close_sender< typename _traits::core_t::_base_t > close()
                 requires( CFG::is_closeable )
         {
                 _core._close();
                 return { &_core };
+        }
+
+        [[nodiscard]] ECOR_FORCE_INLINE static void* _payload( _queue_node& n ) noexcept
+        {
+                return _queue_payload< _traits::call >( n );
+        }
+
+        template < typename Op >
+        static constexpr typename Op::_base::_row_t _pop_rows_stopping[] = {
+            Op::_stopped_row(),
+            &Op::template _value_row< Ts >... };
+
+        template < typename Op >
+        static constexpr
+            typename Op::_base::_row_t _pop_rows_values[] = { &Op::template _value_row< Ts >... };
+
+        /// The rows of the pop operation `Op`: its `set_stopped()` when it can stop, then its
+        /// `set_value()` for each element type.
+        template < typename Op >
+        static constexpr typename Op::_base::_row_t const* _pop_rows() noexcept
+        {
+                if constexpr ( Op::_base::_stops )
+                        return _pop_rows_stopping< Op >;
+                else
+                        return _pop_rows_values< Op >;
+        }
+
+        /// Move the payload of the detached node `n` into `dst`, which must be empty: moved by
+        /// its type when that is not trivially copyable, byte-wise otherwise. Decided at compile
+        /// time unless the queue mixes both kinds of element type.
+        ECOR_FORCE_INLINE static void _take( _queue_node& n, typename _traits::variant_t& dst )
+                requires( !_traits::derived )
+        {
+                _queue_desc_head const& d   = *n._desc;
+                void*                   src = _payload( n );
+                if constexpr ( _traits::plain )
+                        dst._emplace_bytes( d.index, src, d.payload );
+                else if ( _traits::all_vtables || _traits::typed_at[d.index] ) {
+                        _traits::variant_t::_visit_at( d.index, src, [&]< typename T >( T& e ) {
+                                if constexpr ( _queue_needs_vtable< T > )
+                                        ::new ( dst._data() ) T( std::move( e ) );
+                        } );
+                        dst._mark( d.index );
+                } else
+                        dst._emplace_bytes( d.index, src, d.payload );
+        }
+
+        void _release( _queue_node& n )
+        {
+                _queue_release< typename _traits::call_sigs_t >( _core, n );
+        }
+
+        /// Release the item `n`, kept out of the queue by a consumer, and serve the producers
+        /// waiting for its memory.
+        void _release_kept( _queue_node& n )
+        {
+                _core.template _release_kept< CFG::push_api != async_queue_api::try_only >( n );
         }
 
         /// Internal — park `w` as a consumer, handing it the oldest item at once if there is
@@ -7958,7 +7983,7 @@ struct async_queue
         /// PRIVATE, used only for ecor internals.
         bool _park_consumer( _queue_waiter& w )
         {
-                if ( _core._take_into( w ) )
+                if ( _core.template _take_into< _traits::serves_takes >( w ) )
                         return true;
                 if constexpr ( CFG::is_closeable )
                         if ( _core._is_closed() )
@@ -7978,10 +8003,10 @@ private:
         /// Push the element at `src` that `d` describes; see `_queue_core::_push()`.
         ECOR_FORCE_INLINE bool _push( _queue_node_desc const& d, void* src )
         {
-                return _core.template _push< _plain, _all_vtables >( d, src );
+                return _core.template _push< _traits::plain, _traits::all_vtables >( d, src );
         }
 
-        _core_t _core;
+        typename _traits::core_t _core;
 };
 
 /// -------------------------------------------------------------------------------
@@ -8135,10 +8160,11 @@ struct _queue_call_accepts< VT, completion_signatures< S... >, Nullary >
 /// every signature has a row in the queue's call vtable, or the queue has no calls.
 template < typename Queue, typename HandlerSigs >
 concept _pump_answers_calls =
-    !Queue::_call || _queue_call_accepts<
-                         _queue_call_vtable_t< typename Queue::_call_sigs_t >,
-                         HandlerSigs,
-                         _queue_call_sigs< typename Queue::_call_sigs_t >::nullary >::value;
+    !Queue::_traits::call ||
+    _queue_call_accepts<
+        _queue_call_vtable_t< typename Queue::_traits::call_sigs_t >,
+        HandlerSigs,
+        _queue_call_sigs< typename Queue::_traits::call_sigs_t >::nullary >::value;
 
 /// The `schedulable` base of an `event_pump`, holding the node of the item or call being handled.
 /// With `Call` it completes a call with its handler's completion.
@@ -8285,12 +8311,15 @@ struct _pump_has_hooks< H, completion_signatures< S... > >
 /// operation states of the `push_and_wait()` calls it may hold, and the sender returned by
 /// `stop()` completes before the pump is destroyed.
 template < pump_config CFG, typename Queue, typename Handler >
-struct event_pump : _pump_core< typename Queue::_call_sigs_t, Queue::_call, CFG::is_stoppable >,
-                    _queue_waiter,
-                    _pump_stop_base< event_pump< CFG, Queue, Handler >, CFG::is_stoppable >
+struct event_pump
+  : _pump_core< typename Queue::_traits::call_sigs_t, Queue::_traits::call, CFG::is_stoppable >,
+    _queue_waiter,
+    _pump_stop_base< event_pump< CFG, Queue, Handler >, CFG::is_stoppable >
 {
-        using _call_base =
-            _pump_core< typename Queue::_call_sigs_t, Queue::_call, CFG::is_stoppable >;
+        using _call_base = _pump_core<
+            typename Queue::_traits::call_sigs_t,
+            Queue::_traits::call,
+            CFG::is_stoppable >;
         using config_type = CFG;
         using ctx_type    = typename CFG::ctx_type;
         using sender_type = typename CFG::sender_type;
@@ -8324,7 +8353,7 @@ struct event_pump : _pump_core< typename Queue::_call_sigs_t, Queue::_call, CFG:
                 ECOR_ASSERT( !_op );
                 _op.reset();
                 if ( auto* n = this->_kept ) {
-                        if constexpr ( Queue::_call )
+                        if constexpr ( Queue::_traits::call )
                                 if ( n->_desc->kind == _queue_node_kind::call ) {
                                         this->_abandon();
                                         return;
@@ -8343,7 +8372,7 @@ private:
         friend _pump_stop_base< event_pump, true >;
 
         using _stop_base = _pump_stop_base< event_pump, CFG::is_stoppable >;
-        using _event_t   = typename Queue::_variant_t;
+        using _event_t   = typename Queue::_traits::variant_t;
 
         static constexpr bool _closeable = Queue::config_type::is_closeable;
         using _env                       = typename _call_base::env_type;

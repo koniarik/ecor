@@ -6,10 +6,13 @@ and `try_pop()` for every element type, `push()` per type where push parks, one 
 pop parks, `close()` and `closed()` where closeable, and `push_and_wait()` from one
 `task< void >` per type where the call set is non-empty, drained by an `event_pump` whose
 handler completes the call. Receivers carry a live stop token (`stop=1`) or an empty environment
-(`stop=0`). `owning=1` makes every element type move-only with a destructor.
+(`stop=0`). `owning=1` makes every element type move-only with a destructor. With `mix`, the
+queues after the first differ from it in one setting, so the probe shows what queues of two
+configurations share on one memory resource.
 
 Dimensions: pop, push in try_only | parking | cancellable; close 0 | 1; call in none | value |
-value_stop | reply_stop | full; stop 0 | 1; types 1 | 4 | 8; queues 1 | 2 | 4; owning 0 | 1.
+value_stop | reply_stop | full; stop 0 | 1; types 1 | 4 | 8; queues 1 | 2 | 4; owning 0 | 1;
+mix in pop | push | owning, given only when set.
 """
 from .common import BLK, IMM_SENDER, Probe, SYS_MEM, TASK_RECV, cell, flash_of, key_of, params_of
 
@@ -43,6 +46,13 @@ INTERESTING = [
     ('try_only', 'try_only', 1, 'full'),
 ]
 
+# mix name: (what the queues after the first set differently, the first queue's configuration)
+MIXES = {
+    'pop': (dict(pop='parking'), DEFAULT),
+    'push': (dict(push='parking'), ('parking', 'try_only', 0, 'none')),
+    'owning': (dict(owning=1), DEFAULT),
+}
+
 SHAPES = ('uint8_t v;', 'uint32_t v;', 'uint32_t a, b;', 'uint8_t d[16];', 'uint16_t v;',
           'uint64_t v;', 'uint8_t d[32];', 'uint32_t a, b, c;')
 
@@ -60,10 +70,12 @@ def valid(pop, push, close, call):
 def probes(tier):
     out = {}
 
-    def add(cfg, stop, types, queues, owning):
+    def add(cfg, stop, types, queues, owning, mix=None):
         pop, push, close, call = cfg
         kw = dict(pop=pop, push=push, close=close, call=call, stop=stop, types=types,
                   queues=queues, owning=owning)
+        if mix:
+            kw['mix'] = mix
         k = key_of(**kw)
         out.setdefault(k, Probe(NAME, k, lambda kw=kw: source(**kw)))
 
@@ -89,45 +101,54 @@ def probes(tier):
                 add(cfg, 1, t, 1, 1)
             for q in (2, 4):
                 add(cfg, 1, 4, q, 0)
+    for mix, (_, first) in MIXES.items():
+        add(first, 1, 4, 2, 0, mix)
     return list(out.values())
 
 
-def source(pop, push, close, call, stop, types, queues, owning):
+def source(pop, push, close, call, stop, types, queues, owning, mix=None):
     sigs, kind = CALLS[call]
     tok = 'the_token()' if stop else ''
+    # The settings of each queue and the name of its configuration.
+    first = dict(pop=pop, push=push, close=close, owning=owning)
+    per = [first] + [dict(first, **MIXES[mix][0]) if mix else first] * (queues - 1)
+    cfg_of = ['cfg'] + ['cfg1' if mix else 'cfg'] * (queues - 1)
+    assert not (mix and kind)
     L = []
     w = L.append
-    w(f'// async_queue probe: {key_of(pop=pop, push=push, close=close, call=call, stop=stop, types=types, queues=queues, owning=owning)}')
+    w(f'// async_queue probe: {key_of(pop=pop, push=push, close=close, call=call, stop=stop, types=types, queues=queues, owning=owning)}'
+      + (f',mix={mix}' if mix else ''))
     w('#include <ecor/ecor.hpp>')
     w('')
     w('#include <cstdint>')
     w('')
     w('using namespace ecor;')
     w('')
-    if owning:
+    if any(c['owning'] for c in per):
         w('extern "C" void release( void* );')
         w('')
     w(SYS_MEM)
     w('namespace')
     w('{')
-    if owning:
+    if any(c['owning'] for c in per):
         w(BLK)
     for q in range(queues):
         for i in range(types):
-            w(f'struct e{q}_{i} {{ {SHAPES[i % len(SHAPES)]}{" blk h;" if owning else ""} }};')
+            w(f'struct e{q}_{i} {{ {SHAPES[i % len(SHAPES)]}{" blk h;" if per[q]["owning"] else ""} }};')
     w('')
-    w('struct cfg : queue_default_cfg< sys_mem >')
-    w('{')
-    w(f'        static constexpr async_queue_api pop_api      = async_queue_api::{pop};')
-    w(f'        static constexpr async_queue_api push_api     = async_queue_api::{push};')
-    w(f'        static constexpr bool            is_closeable = {"true" if close else "false"};')
-    if owning:
-        w('        static constexpr bool trivially_copyable_only = false;')
-    if sigs:
-        w(f'        using push_and_wait_signatures = completion_signatures< {sigs} >;')
-    w('};')
+    for name, c in dict(zip(cfg_of, per)).items():
+        w(f'struct {name} : queue_default_cfg< sys_mem >')
+        w('{')
+        w(f'        static constexpr async_queue_api pop_api      = async_queue_api::{c["pop"]};')
+        w(f'        static constexpr async_queue_api push_api     = async_queue_api::{c["push"]};')
+        w(f'        static constexpr bool            is_closeable = {"true" if c["close"] else "false"};')
+        if c['owning']:
+            w('        static constexpr bool trivially_copyable_only = false;')
+        if sigs:
+            w(f'        using push_and_wait_signatures = completion_signatures< {sigs} >;')
+        w('};')
     for q in range(queues):
-        w(f'using q{q}_t = async_queue< cfg, {", ".join(f"e{q}_{i}" for i in range(types))} >;')
+        w(f'using q{q}_t = async_queue< {cfg_of[q]}, {", ".join(f"e{q}_{i}" for i in range(types))} >;')
     w('}  // namespace')
     w('')
     w('extern sys_mem& the_mem();')
@@ -168,8 +189,8 @@ def source(pop, push, close, call, stop, types, queues, owning):
     w('        void set_value() noexcept { sink( this ); }')
     w('        void set_stopped() noexcept { sink( nullptr ); }')
     w('};')
-    if pop != 'try_only':
-        for q in range(queues):
+    for q in range(queues):
+        if per[q]['pop'] != 'try_only':
             w(f'struct pop_recv{q} : env_holder')
             w('{')
             w('        using receiver_concept = receiver_t;')
@@ -236,14 +257,14 @@ def source(pop, push, close, call, stop, types, queues, owning):
             w(f'        p{q}.start();')
         for i in range(types):
             t = f'e{q}_{i}'
-            if push != 'try_only':
+            if per[q]['push'] != 'try_only':
                 w(f'        {{ auto op = q{q}.push( {t}{{}} ).connect( sig_recv{{ {tok} }} ); op.start(); sink( &op ); }}')
             w(f'        sink_b( q{q}.try_push( {t}{{}} ) );')
         if call != 'reply_stop':
             w(f'        {{ auto v = q{q}.try_pop(); v.visit( []( auto& x ) {{ sink( &x ); }} ); }}')
-            if pop != 'try_only':
+            if per[q]['pop'] != 'try_only':
                 w(f'        {{ auto op = q{q}.pop().connect( pop_recv{q}{{ {tok} }} ); op.start(); sink( &op ); }}')
-        if close:
+        if per[q]['close']:
             w(f'        {{ auto op = q{q}.close().connect( sig_recv{{ {tok} }} ); op.start(); sink( &op ); sink_b( q{q}.closed() ); }}')
         if kind:
             for i in range(types):

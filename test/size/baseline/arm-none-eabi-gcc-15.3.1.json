@@ -20,11 +20,11 @@
    0
   ],
   "arena/arenas=2,mems=n,objs=1": [
-   1568,
+   1570,
    0
   ],
   "arena/arenas=2,mems=n,objs=4": [
-   2976,
+   2978,
    0
   ],
   "arena/arenas=4,mems=1,objs=1": [
@@ -36,11 +36,11 @@
    0
   ],
   "arena/arenas=4,mems=n,objs=1": [
-   2548,
+   2530,
    0
   ],
   "arena/arenas=4,mems=n,objs=4": [
-   5400,
+   5382,
    0
   ],
   "awaited/kind=child,rows=full,n=1,distinct=0": [
@@ -1156,43 +1156,43 @@
    0
   ],
   "program/coros=100,types=5,holders=10,queues=1,qtypes=4,ll=5,seq=2,lto=0": [
-   131112,
+   131104,
    49292
   ],
   "program/coros=100,types=5,holders=10,queues=1,qtypes=4,ll=5,seq=2,lto=0,cfg=owning": [
-   110544,
+   110536,
    49292
   ],
   "program/coros=100,types=5,holders=10,queues=1,qtypes=4,ll=5,seq=2,lto=1": [
-   124848,
+   124844,
    49292
   ],
   "program/coros=100,types=5,holders=10,queues=1,qtypes=4,ll=5,seq=2,lto=1,cfg=owning": [
-   103092,
+   103088,
    49292
   ],
   "program/coros=1000,types=20,holders=100,queues=5,qtypes=8,ll=50,seq=10,lto=0": [
-   1455640,
+   1455636,
    49828
   ],
   "program/coros=1000,types=20,holders=100,queues=5,qtypes=8,ll=50,seq=10,lto=0,cfg=owning": [
-   1216772,
+   1216768,
    49828
   ],
   "program/coros=1000,types=20,holders=100,queues=5,qtypes=8,ll=50,seq=10,lto=1": [
-   1412400,
+   1412392,
    49828
   ],
   "program/coros=1000,types=20,holders=100,queues=5,qtypes=8,ll=50,seq=10,lto=1,cfg=owning": [
-   1186836,
+   1186828,
    49828
   ],
   "program/coros=300,types=10,holders=30,queues=2,qtypes=6,ll=15,seq=5,lto=0": [
-   419492,
+   419488,
    49420
   ],
   "program/coros=300,types=10,holders=30,queues=2,qtypes=6,ll=15,seq=5,lto=0,cfg=owning": [
-   352172,
+   352164,
    49420
   ],
   "program/coros=300,types=10,holders=30,queues=2,qtypes=6,ll=15,seq=5,lto=1": [
@@ -1204,7 +1204,7 @@
    49420
   ],
   "pump/pumps=1,stoppable=0,handler=hooks,types=4,qcfg=call": [
-   2704,
+   2700,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=hooks,types=4,qcfg=closeable": [
@@ -1212,15 +1212,15 @@
    0
   ],
   "pump/pumps=1,stoppable=0,handler=hooks,types=4,qcfg=default": [
-   1890,
+   1878,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=hooks,types=4,qcfg=derived": [
-   1494,
+   1478,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=imm,types=1,qcfg=default": [
-   676,
+   672,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=imm,types=1,qcfg=default,owning=1": [
@@ -1228,7 +1228,7 @@
    0
   ],
   "pump/pumps=1,stoppable=0,handler=imm,types=1,qcfg=derived": [
-   730,
+   726,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=imm,types=4,qcfg=call": [
@@ -1240,43 +1240,51 @@
    0
   ],
   "pump/pumps=1,stoppable=0,handler=imm,types=4,qcfg=default": [
-   828,
+   816,
+   0
+  ],
+  "pump/pumps=1,stoppable=0,handler=imm,types=4,qcfg=default,beside=pop": [
+   1284,
+   0
+  ],
+  "pump/pumps=1,stoppable=0,handler=imm,types=4,qcfg=default,beside=try": [
+   1096,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=imm,types=4,qcfg=default,owning=1": [
-   1080,
+   1068,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=imm,types=4,qcfg=derived": [
-   1020,
+   1008,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=imm,types=8,qcfg=default": [
-   976,
+   964,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=imm,types=8,qcfg=default,owning=1": [
-   1478,
+   1466,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=imm,types=8,qcfg=derived": [
-   1356,
+   1344,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=task,types=1,qcfg=default": [
-   1122,
+   1114,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=task,types=1,qcfg=default,owning=1": [
-   1188,
+   1184,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=task,types=1,qcfg=derived": [
-   1176,
+   1168,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=task,types=4,qcfg=call": [
-   2676,
+   2672,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=task,types=4,qcfg=closeable": [
@@ -1284,27 +1292,27 @@
    0
   ],
   "pump/pumps=1,stoppable=0,handler=task,types=4,qcfg=default": [
-   1866,
+   1854,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=task,types=4,qcfg=default,owning=1": [
-   2120,
+   2108,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=task,types=4,qcfg=derived": [
-   1466,
+   1450,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=task,types=8,qcfg=default": [
-   2794,
+   2782,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=task,types=8,qcfg=default,owning=1": [
-   3294,
+   3282,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=task,types=8,qcfg=derived": [
-   1798,
+   1782,
    0
   ],
   "pump/pumps=1,stoppable=1,handler=hooks,types=4,qcfg=call": [
@@ -1316,19 +1324,19 @@
    0
   ],
   "pump/pumps=1,stoppable=1,handler=hooks,types=4,qcfg=default": [
-   2160,
+   2144,
    0
   ],
   "pump/pumps=1,stoppable=1,handler=hooks,types=4,qcfg=derived": [
-   1760,
+   1744,
    0
   ],
   "pump/pumps=1,stoppable=1,handler=imm,types=1,qcfg=default": [
-   936,
+   930,
    0
   ],
   "pump/pumps=1,stoppable=1,handler=imm,types=4,qcfg=call": [
-   1910,
+   1908,
    0
   ],
   "pump/pumps=1,stoppable=1,handler=imm,types=4,qcfg=closeable": [
@@ -1336,19 +1344,19 @@
    0
   ],
   "pump/pumps=1,stoppable=1,handler=imm,types=4,qcfg=default": [
-   1088,
+   1074,
    0
   ],
   "pump/pumps=1,stoppable=1,handler=imm,types=4,qcfg=derived": [
-   1280,
+   1266,
    0
   ],
   "pump/pumps=1,stoppable=1,handler=imm,types=8,qcfg=default": [
-   1236,
+   1222,
    0
   ],
   "pump/pumps=1,stoppable=1,handler=task,types=1,qcfg=default": [
-   1388,
+   1380,
    0
   ],
   "pump/pumps=1,stoppable=1,handler=task,types=4,qcfg=call": [
@@ -1360,83 +1368,83 @@
    0
   ],
   "pump/pumps=1,stoppable=1,handler=task,types=4,qcfg=default": [
-   2132,
+   2116,
    0
   ],
   "pump/pumps=1,stoppable=1,handler=task,types=4,qcfg=derived": [
-   1732,
+   1716,
    0
   ],
   "pump/pumps=1,stoppable=1,handler=task,types=8,qcfg=default": [
-   3060,
+   3044,
    0
   ],
   "pump/pumps=2,stoppable=0,handler=imm,types=4,qcfg=default": [
-   1236,
+   1220,
    0
   ],
   "pump/pumps=2,stoppable=0,handler=task,types=4,qcfg=default": [
-   3096,
+   3080,
    0
   ],
   "pump/pumps=2,stoppable=1,handler=imm,types=4,qcfg=default": [
-   1602,
+   1586,
    0
   ],
   "pump/pumps=2,stoppable=1,handler=task,types=4,qcfg=default": [
-   3464,
+   3448,
    0
   ],
   "pump/pumps=4,stoppable=0,handler=imm,types=4,qcfg=default": [
-   1958,
+   1942,
    0
   ],
   "pump/pumps=4,stoppable=0,handler=task,types=4,qcfg=default": [
-   5368,
+   5352,
    0
   ],
   "pump/pumps=4,stoppable=1,handler=imm,types=4,qcfg=default": [
-   2478,
+   2462,
    0
   ],
   "pump/pumps=4,stoppable=1,handler=task,types=4,qcfg=default": [
-   5888,
+   5872,
    0
   ],
   "pump/pumps=8,stoppable=0,handler=imm,types=4,qcfg=default": [
-   3442,
+   3426,
    0
   ],
   "pump/pumps=8,stoppable=0,handler=imm,types=4,qcfg=default,owning=1": [
-   5430,
+   5414,
    0
   ],
   "pump/pumps=8,stoppable=0,handler=imm,types=4,qcfg=derived": [
-   4932,
+   4916,
    0
   ],
   "pump/pumps=8,stoppable=0,handler=task,types=4,qcfg=default": [
-   9996,
+   9980,
    0
   ],
   "pump/pumps=8,stoppable=0,handler=task,types=4,qcfg=default,owning=1": [
-   11972,
+   11956,
    0
   ],
   "pump/pumps=8,stoppable=0,handler=task,types=4,qcfg=derived": [
-   7032,
+   7016,
    0
   ],
   "pump/pumps=8,stoppable=1,handler=hooks,types=4,qcfg=default": [
-   11756,
+   11740,
    0
   ],
   "pump/pumps=8,stoppable=1,handler=imm,types=4,qcfg=default": [
-   4274,
+   4258,
    0
   ],
   "pump/pumps=8,stoppable=1,handler=task,types=4,qcfg=default": [
-   10832,
+   10816,
    0
   ],
   "queue/pop=cancellable,push=cancellable,close=0,call=full,stop=0,types=4,queues=1,owning=0": [
@@ -1608,63 +1616,63 @@
    0
   ],
   "queue/pop=cancellable,push=try_only,close=0,call=full,stop=0,types=4,queues=1,owning=0": [
-   3962,
+   3954,
    0
   ],
   "queue/pop=cancellable,push=try_only,close=0,call=full,stop=1,types=4,queues=1,owning=0": [
-   4096,
+   4088,
    0
   ],
   "queue/pop=cancellable,push=try_only,close=0,call=none,stop=0,types=4,queues=1,owning=0": [
-   774,
+   766,
    0
   ],
   "queue/pop=cancellable,push=try_only,close=0,call=none,stop=1,types=1,queues=1,owning=0": [
-   786,
+   778,
    0
   ],
   "queue/pop=cancellable,push=try_only,close=0,call=none,stop=1,types=1,queues=1,owning=1": [
-   868,
+   860,
    0
   ],
   "queue/pop=cancellable,push=try_only,close=0,call=none,stop=1,types=4,queues=1,owning=0": [
-   966,
+   958,
    0
   ],
   "queue/pop=cancellable,push=try_only,close=0,call=none,stop=1,types=4,queues=1,owning=1": [
-   1304,
+   1300,
    0
   ],
   "queue/pop=cancellable,push=try_only,close=0,call=none,stop=1,types=4,queues=2,owning=0": [
-   1372,
+   1360,
    0
   ],
   "queue/pop=cancellable,push=try_only,close=0,call=none,stop=1,types=4,queues=4,owning=0": [
-   2078,
+   2054,
    0
   ],
   "queue/pop=cancellable,push=try_only,close=0,call=none,stop=1,types=8,queues=1,owning=0": [
-   1154,
+   1146,
    0
   ],
   "queue/pop=cancellable,push=try_only,close=0,call=none,stop=1,types=8,queues=1,owning=1": [
-   1836,
+   1828,
    0
   ],
   "queue/pop=cancellable,push=try_only,close=0,call=value,stop=0,types=4,queues=1,owning=0": [
-   2760,
+   2758,
    0
   ],
   "queue/pop=cancellable,push=try_only,close=0,call=value,stop=1,types=4,queues=1,owning=0": [
-   2942,
+   2928,
    0
   ],
   "queue/pop=cancellable,push=try_only,close=0,call=value_stop,stop=0,types=4,queues=1,owning=0": [
-   2974,
+   2972,
    0
   ],
   "queue/pop=cancellable,push=try_only,close=0,call=value_stop,stop=1,types=4,queues=1,owning=0": [
-   3104,
+   3094,
    0
   ],
   "queue/pop=cancellable,push=try_only,close=1,call=full,stop=0,types=4,queues=1,owning=0": [
@@ -1832,63 +1840,67 @@
    0
   ],
   "queue/pop=parking,push=try_only,close=0,call=full,stop=0,types=4,queues=1,owning=0": [
-   3962,
+   3954,
    0
   ],
   "queue/pop=parking,push=try_only,close=0,call=full,stop=1,types=4,queues=1,owning=0": [
-   3962,
+   3958,
    0
   ],
   "queue/pop=parking,push=try_only,close=0,call=none,stop=0,types=4,queues=1,owning=0": [
-   774,
+   766,
    0
   ],
   "queue/pop=parking,push=try_only,close=0,call=none,stop=1,types=1,queues=1,owning=0": [
-   598,
+   594,
    0
   ],
   "queue/pop=parking,push=try_only,close=0,call=none,stop=1,types=1,queues=1,owning=1": [
-   680,
+   676,
    0
   ],
   "queue/pop=parking,push=try_only,close=0,call=none,stop=1,types=4,queues=1,owning=0": [
-   778,
+   774,
    0
   ],
   "queue/pop=parking,push=try_only,close=0,call=none,stop=1,types=4,queues=1,owning=1": [
-   1120,
+   1116,
    0
   ],
   "queue/pop=parking,push=try_only,close=0,call=none,stop=1,types=4,queues=2,owning=0": [
-   1172,
+   1160,
+   0
+  ],
+  "queue/pop=parking,push=try_only,close=0,call=none,stop=1,types=4,queues=2,owning=0,mix=push": [
+   1476,
    0
   ],
   "queue/pop=parking,push=try_only,close=0,call=none,stop=1,types=4,queues=4,owning=0": [
-   1838,
+   1814,
    0
   ],
   "queue/pop=parking,push=try_only,close=0,call=none,stop=1,types=8,queues=1,owning=0": [
-   966,
+   962,
    0
   ],
   "queue/pop=parking,push=try_only,close=0,call=none,stop=1,types=8,queues=1,owning=1": [
-   1654,
+   1646,
    0
   ],
   "queue/pop=parking,push=try_only,close=0,call=value,stop=0,types=4,queues=1,owning=0": [
-   2760,
+   2758,
    0
   ],
   "queue/pop=parking,push=try_only,close=0,call=value,stop=1,types=4,queues=1,owning=0": [
-   2772,
+   2762,
    0
   ],
   "queue/pop=parking,push=try_only,close=0,call=value_stop,stop=0,types=4,queues=1,owning=0": [
-   2974,
+   2972,
    0
   ],
   "queue/pop=parking,push=try_only,close=0,call=value_stop,stop=1,types=4,queues=1,owning=0": [
-   2986,
+   2976,
    0
   ],
   "queue/pop=parking,push=try_only,close=1,call=full,stop=0,types=4,queues=1,owning=0": [
@@ -2060,75 +2072,83 @@
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=full,stop=0,types=4,queues=1,owning=0": [
-   3768,
+   3756,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=full,stop=1,types=1,queues=1,owning=0": [
-   2046,
+   2038,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=full,stop=1,types=1,queues=1,owning=1": [
-   2132,
+   2124,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=full,stop=1,types=4,queues=1,owning=0": [
-   3768,
+   3756,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=full,stop=1,types=4,queues=1,owning=1": [
-   4170,
+   4162,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=full,stop=1,types=4,queues=2,owning=0": [
-   6326,
+   6310,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=full,stop=1,types=4,queues=4,owning=0": [
-   11432,
+   11408,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=full,stop=1,types=8,queues=1,owning=0": [
-   5908,
+   5900,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=full,stop=1,types=8,queues=1,owning=1": [
-   6710,
+   6702,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=none,stop=0,types=4,queues=1,owning=0": [
-   578,
+   564,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=none,stop=1,types=1,queues=1,owning=0": [
-   432,
+   424,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=none,stop=1,types=1,queues=1,owning=1": [
-   514,
+   506,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=none,stop=1,types=4,queues=1,owning=0": [
-   578,
+   564,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=none,stop=1,types=4,queues=1,owning=1": [
-   912,
+   894,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=none,stop=1,types=4,queues=2,owning=0": [
-   862,
+   840,
+   0
+  ],
+  "queue/pop=try_only,push=try_only,close=0,call=none,stop=1,types=4,queues=2,owning=0,mix=owning": [
+   1236,
+   0
+  ],
+  "queue/pop=try_only,push=try_only,close=0,call=none,stop=1,types=4,queues=2,owning=0,mix=pop": [
+   1050,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=none,stop=1,types=4,queues=4,owning=0": [
-   1346,
+   1312,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=none,stop=1,types=8,queues=1,owning=0": [
-   726,
+   712,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=none,stop=1,types=8,queues=1,owning=1": [
-   1410,
+   1392,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=reply_stop,stop=0,types=4,queues=1,owning=0": [
@@ -2152,11 +2172,11 @@
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=reply_stop,stop=1,types=4,queues=2,owning=0": [
-   4514,
+   4510,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=reply_stop,stop=1,types=4,queues=4,owning=0": [
-   7952,
+   7948,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=reply_stop,stop=1,types=8,queues=1,owning=0": [
@@ -2168,47 +2188,47 @@
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=value,stop=0,types=4,queues=1,owning=0": [
-   2570,
+   2562,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=value,stop=1,types=4,queues=1,owning=0": [
-   2570,
+   2562,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=value_stop,stop=0,types=4,queues=1,owning=0": [
-   2784,
+   2776,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=value_stop,stop=1,types=1,queues=1,owning=0": [
-   1612,
+   1604,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=value_stop,stop=1,types=1,queues=1,owning=1": [
-   1702,
+   1698,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=value_stop,stop=1,types=4,queues=1,owning=0": [
-   2784,
+   2776,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=value_stop,stop=1,types=4,queues=1,owning=1": [
-   3186,
+   3182,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=value_stop,stop=1,types=4,queues=2,owning=0": [
-   4594,
+   4578,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=value_stop,stop=1,types=4,queues=4,owning=0": [
-   8092,
+   8064,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=value_stop,stop=1,types=8,queues=1,owning=0": [
-   4208,
+   4204,
    0
   ],
   "queue/pop=try_only,push=try_only,close=0,call=value_stop,stop=1,types=8,queues=1,owning=1": [
-   5010,
+   5002,
    0
   ],
   "queue/pop=try_only,push=try_only,close=1,call=full,stop=0,types=4,queues=1,owning=0": [

@@ -7,7 +7,10 @@ sender (`imm`), a `task< void >` from a free coroutine (`task`), or that with `o
 `on_stopped()` hooks (`hooks`). On a `call` queue the handler completes `push_and_wait()` calls
 as well, and one coroutine per queue makes such a call. `owning=1` makes every element type
 move-only with a destructor. A `derived` queue has one abstract element type, set with
-`derived_elements`, and `types` types derived from it are pushed into it.
+`derived_elements`, and `types` types derived from it are pushed into it. With `beside`, the
+program also has a queue over the same memory resource that no pump drains: one of the default
+configuration emptied with `try_pop()` (`try`), or one with `pop_api = parking` and a `pop()`
+(`pop`).
 
 Dimensions:
   pumps      1 | 2 | 4 | 8
@@ -17,6 +20,7 @@ Dimensions:
   qcfg       default | closeable | call (a `push_and_wait` set: value and stopped rows for
              `imm`, value, error and stopped rows for a task handler) | derived
   owning     0 | 1, given only when 1
+  beside     try | pop, given only when set
 """
 from .common import BLK, IMM_SENDER, Probe, SYS_MEM, TASK_RECV, cell, flash_of, key_of
 
@@ -65,10 +69,12 @@ def probes(tier):
                 add(handler=handler, types=types, qcfg='derived')
             add(handler=handler, pumps=8, owning=1)
             add(handler=handler, pumps=8, qcfg='derived')
+    for beside in ('try', 'pop'):
+        add(beside=beside)
     return list(out.values())
 
 
-def source(pumps, stoppable, handler, types, qcfg, owning=0):
+def source(pumps, stoppable, handler, types, qcfg, owning=0, beside=None):
     derived = qcfg == 'derived'
     sender_sigs = 'set_value_t(), set_stopped_t()'
     call_sigs = None
@@ -78,7 +84,8 @@ def source(pumps, stoppable, handler, types, qcfg, owning=0):
     L = []
     w = L.append
     key = key_of(pumps=pumps, stoppable=stoppable, handler=handler, types=types, qcfg=qcfg)
-    w(f'// event_pump probe: {key}{",owning=1" if owning else ""}')
+    w(f'// event_pump probe: {key}{",owning=1" if owning else ""}'
+      + (f',beside={beside}' if beside else ''))
     w('#include <ecor/ecor.hpp>')
     w('')
     w('#include <cstdint>')
@@ -209,6 +216,26 @@ def source(pumps, stoppable, handler, types, qcfg, owning=0):
             w('        co_await q.push_and_wait( ev );')
             w('        sink( &ev );')
             w('}')
+    if beside:
+        for i in range(types):
+            w(f'struct x{i} {{ uint8_t d[{2 + 4 * (i % 4)}]; }};')
+        w('struct xcfg : queue_default_cfg< sys_mem >')
+        w('{')
+        if beside == 'pop':
+            w('        static constexpr async_queue_api pop_api = async_queue_api::parking;')
+        w('};')
+        w(f'using qx_t = async_queue< xcfg, {", ".join(f"x{i}" for i in range(types))} >;')
+        if beside == 'pop':
+            w('struct pop_recv')
+            w('{')
+            w('        using receiver_concept = receiver_t;')
+            for i in range(types):
+                w(f'        void set_value( x{i}& v ) noexcept {{ sink( &v ); }}')
+            w('        [[nodiscard]] empty_env get_env() const noexcept')
+            w('        {')
+            w('                return {};')
+            w('        }')
+            w('};')
     w('}  // namespace')
     w('')
     w('void probe()')
@@ -225,6 +252,13 @@ def source(pumps, stoppable, handler, types, qcfg, owning=0):
             w(f'        {{ auto o = call{q}( ctx, q{q} ).connect( dr{{}} ); o.start(); sink( &o ); }}')
         if stoppable:
             w(f'        {{ auto o = p{q}.stop().connect( done_recv{{}} ); o.start(); sink( &o ); }}')
+    if beside:
+        w('        qx_t qx{ the_mem() };')
+        for i in range(types):
+            w(f'        sink_b( qx.try_push( x{i}{{}} ) );')
+        w('        { auto v = qx.try_pop(); v.visit( []( auto& x ) { sink( &x ); } ); }')
+        if beside == 'pop':
+            w('        { auto o = qx.pop().connect( pop_recv{} ); o.start(); sink( &o ); }')
     w('        ctx.core.run_n( 64 );')
     w('}')
     return '\n'.join(L) + '\n'

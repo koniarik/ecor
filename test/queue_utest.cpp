@@ -625,8 +625,8 @@ TEST_CASE( "async_queue - trivially copyable types need no vtable" )
 {
         // Every element type trivially copyable: no vtables at all, and every take byte-wise.
         using plain_q = async_queue< minimal_cfg, uint8_t, uint64_t, blob >;
-        static_assert( plain_q::_plain );
-        static_assert( plain_q::_desc_of< blob >.vt == nullptr );
+        static_assert( plain_q::_traits::plain );
+        static_assert( plain_q::_traits::desc_of< blob >.vt == nullptr );
 
         nd_mem  mem;
         plain_q q{ mem };
@@ -647,8 +647,8 @@ TEST_CASE( "async_queue - trivially copyable types need no vtable" )
         // The decision is per element type: next to a `std::string`, which needs a vtable, an
         // `int` has none, and taking tells the two apart.
         using mixed_q = async_queue< typed_cfg, int, std::string >;
-        static_assert( !mixed_q::_plain && !mixed_q::_all_vtables );
-        static_assert( mixed_q::_desc_of< int >.vt == nullptr );
+        static_assert( !mixed_q::_traits::plain && !mixed_q::_traits::all_vtables );
+        static_assert( mixed_q::_traits::desc_of< int >.vt == nullptr );
 
         mixed_q m{ mem };
         CHECK( m.try_push( 1 ) );
@@ -667,16 +667,16 @@ TEST_CASE( "async_queue - trivially copyable types need no vtable" )
 
         // pop() delivers by the descriptor's index, so it needs no vtable either.
         using pop_q = async_queue< pop_only_cfg, int >;
-        static_assert( pop_q::_plain );
-        static_assert( pop_q::_desc_of< int >.vt == nullptr );
+        static_assert( pop_q::_traits::plain );
+        static_assert( pop_q::_traits::desc_of< int >.vt == nullptr );
 
         // Runtime CHECKs: the vtables are weak symbols, and GCC under -fsanitize=undefined
         // declines to fold `&weak != nullptr` into a constant expression. A vtable's destroy is
         // never null: a trivially destructible payload shares one empty function.
         using noted_q = async_queue< typed_cfg, copy_noted >;
-        CHECK( mixed_q::_desc_of< std::string >.vt != nullptr );
-        CHECK( mixed_q::_desc_of< std::string >.vt->destroy != &_queue_node_no_destroy );
-        CHECK( noted_q::_desc_of< copy_noted >.vt->destroy == &_queue_node_no_destroy );
+        CHECK( mixed_q::_traits::desc_of< std::string >.vt != nullptr );
+        CHECK( mixed_q::_traits::desc_of< std::string >.vt->destroy != &_queue_node_no_destroy );
+        CHECK( noted_q::_traits::desc_of< copy_noted >.vt->destroy == &_queue_node_no_destroy );
 }
 
 namespace
@@ -1296,16 +1296,20 @@ TEST_CASE( "async_queue - is_closeable=false removes the shutdown protocol" )
         // With neither cancellation nor close able to stop a waiter, set_stopped_t() is not in
         // the signatures, so a receiver without set_stopped() connects.
         static_assert(
-            std::same_as< min_q::_pop_completions_t, completion_signatures< set_value_t( int& ) > >,
+            std::same_as<
+                min_q::_traits::pop_completions_t,
+                completion_signatures< set_value_t( int& ) > >,
             "pop() must not promise set_stopped() it can never deliver" );
         static_assert(
-            std::same_as< min_q::_push_completions_t, completion_signatures< set_value_t() > >,
+            std::same_as<
+                min_q::_traits::push_completions_t,
+                completion_signatures< set_value_t() > >,
             "push() must not promise set_stopped() it can never deliver" );
 
         // A closeable queue keeps the signature even with cancellation off.
         static_assert(
             std::same_as<
-                async_queue< unstoppable_cfg, int >::_pop_completions_t,
+                async_queue< unstoppable_cfg, int >::_traits::pop_completions_t,
                 completion_signatures< set_value_t( int& ), set_stopped_t() > >,
             "close() can still stop a parked consumer, so the signature must remain" );
 
@@ -1389,7 +1393,7 @@ TEST_CASE( "async_queue - mutable internals are not reachable from outside" )
         static_assert( !_has_core_member< q_t >, "_core must be private" );
         static_assert( !_has_push_internal< q_t >, "_push must be private" );
 
-        static_assert( requires { typename q_t::_core_t; } );
+        static_assert( requires { typename q_t::_traits::core_t; } );
         static_assert( requires { typename q_t::value_type; } );
 }
 
@@ -1413,7 +1417,7 @@ TEST_CASE( "async_queue - async_queue_api::try_only removes the sender and its p
 
         // Delivery reads the descriptor's index, so a node needs nothing per element type for
         // pop(): a trivially copyable element type has no vtable with pop() or without it.
-        static_assert( async_queue< pop_only_cfg, int >::_desc_of< int >.vt == nullptr );
+        static_assert( async_queue< pop_only_cfg, int >::_traits::desc_of< int >.vt == nullptr );
 
         // try_push/try_pop keep working without the senders.
         nd_mem                          mem;
@@ -1442,10 +1446,10 @@ TEST_CASE( "async_queue - queues over one memory resource share their core insta
         using b_t = async_queue< nd_cfg, blob, uint8_t, int >;
 
         static_assert(
-            std::same_as< a_t::_core_t, b_t::_core_t >,
+            std::same_as< a_t::_traits::core_t, b_t::_traits::core_t >,
             "queue cores must not be instantiated per element-type pack" );
         static_assert(
-            std::same_as< a_t::_core_t, _queue_core< nd_mem, true > >,
+            std::same_as< a_t::_traits::core_t, _queue_core< nd_mem, true > >,
             "the core must depend only on the memory resource and is_closeable" );
 }
 
@@ -1890,7 +1894,7 @@ TEST_CASE( "event_pump - drains events one handler at a time" )
 
 TEST_CASE( "event_pump - drains a plain queue" )
 {
-        static_assert( plain_pump_q::_plain );
+        static_assert( plain_pump_q::_traits::plain );
 
         nd_mem                     mem;
         task_ctx                   ctx{ mem };
@@ -2693,12 +2697,13 @@ TEST_CASE( "push_and_wait - layout is pinned alongside the rest of the queue" )
         static_assert( sizeof( _queue_call_op_of< done_q, done_recv > ) == 8 * ptr );
 
         // A call descriptor shares its index with the item descriptor of the same type.
-        static_assert( call_q::_call_desc_of< req >.kind == _queue_node_kind::call );
-        static_assert( call_q::_desc_of< req >.kind == _queue_node_kind::item );
-        static_assert( call_q::_call_desc_of< req >.index == call_q::_desc_of< req >.index );
+        static_assert( call_q::_traits::call_desc_of< req >.kind == _queue_node_kind::call );
+        static_assert( call_q::_traits::desc_of< req >.kind == _queue_node_kind::item );
         static_assert(
-            typed_call_q::_call_desc_of< counted >.index ==
-            typed_call_q::_desc_of< counted >.index );
+            call_q::_traits::call_desc_of< req >.index == call_q::_traits::desc_of< req >.index );
+        static_assert(
+            typed_call_q::_traits::call_desc_of< counted >.index ==
+            typed_call_q::_traits::desc_of< counted >.index );
 
         // A set with a stopped signature has it sorted to the front of its vtable, whose
         // single-signature instantiation is then a base of the vtable: the call's operation
@@ -2718,7 +2723,7 @@ TEST_CASE( "push_and_wait - layout is pinned alongside the rest of the queue" )
 
         // Queues with and without calls share one core: the code that tells a call from an
         // allocated node lives in the queue, which knows the call's signatures.
-        static_assert( std::same_as< call_q::_core_t, q_t::_core_t > );
+        static_assert( std::same_as< call_q::_traits::core_t, q_t::_traits::core_t > );
 }
 
 TEST_CASE( "push_and_wait - a typed reply leaves the queue without pop() and try_pop()" )
@@ -3562,7 +3567,7 @@ TEST_CASE( "push_and_wait - destroying a queued call unregisters its stop callba
 
 TEST_CASE( "push_and_wait - try_pop() completes calls of both element kinds on a mixed queue" )
 {
-        static_assert( !mixed_call_q::_plain && !mixed_call_q::_all_vtables );
+        static_assert( !mixed_call_q::_traits::plain && !mixed_call_q::_traits::all_vtables );
 
         nd_mem                     mem;
         mixed_call_q               q{ mem };
@@ -3591,7 +3596,7 @@ TEST_CASE( "push_and_wait - try_pop() completes calls of both element kinds on a
 
 TEST_CASE( "push_and_wait - an empty element type is called like any other" )
 {
-        static_assert( ping_call_q::_call_desc_of< ping >.payload == 0 );
+        static_assert( ping_call_q::_traits::call_desc_of< ping >.payload == 0 );
 
         nd_mem                     mem;
         ping_call_q                q{ mem };
@@ -4473,7 +4478,7 @@ TEST_CASE( "async_queue - derived_elements admits a type derived through another
         de_q                       q{ mem };
         std::vector< std::string > log;
         int                        destroyed = 0;
-        static_assert( de_q::_slot_index< de_grand > == 0 );
+        static_assert( de_q::_traits::slot_index< de_grand > == 0 );
         CHECK( q.try_push( de_grand{ &destroyed, 5, 6 } ) );
         de_open( log, q );
         CHECK( log == std::vector< std::string >{ "derived:5:6" } );
@@ -4483,7 +4488,7 @@ TEST_CASE( "async_queue - derived_elements admits a type derived through another
 
 TEST_CASE( "async_queue - derived_elements refuses a const object" )
 {
-        static_assert( de_q::_slot_index< de_derived const > == 2 );
+        static_assert( de_q::_traits::slot_index< de_derived const > == 2 );
         static_assert( !std::constructible_from< de_q::push_bundle, de_derived const&& > );
         static_assert( std::constructible_from< de_q::push_bundle, de_derived&& > );
         static_assert( !_accepts_const_derived_call< de_call_q > );
@@ -5295,6 +5300,150 @@ TEST_CASE( "event_pump - a handler pushing into another queue over the same full
         CHECK(
             log == std::vector< std::string >{
                        "fwd-start:1", "fwd-done:1", "fwd-start:2", "fwd-done:2" } );
+}
+
+namespace
+{
+        /// Only a parked `push()` waits for an item to leave.
+        struct sv_push_cfg : queue_default_cfg< de_mem >
+        {
+                static constexpr async_queue_api push_api = async_queue_api::parking;
+        };
+
+        using sv_push_q = async_queue< sv_push_cfg, int >;
+
+        /// Closeable, with nothing asynchronous: only `close()` waits for an item to leave.
+        struct sv_close_cfg : queue_default_cfg< de_mem >
+        {
+                static constexpr bool is_closeable = true;
+        };
+
+        using sv_close_q = async_queue< sv_close_cfg, int >;
+
+        /// As `sv_close_cfg`, for a queue that a pump drains.
+        struct sv_close_pump_cfg : sv_close_cfg
+        {
+                static constexpr async_queue_api pop_api = async_queue_api::parking;
+        };
+
+        using sv_close_pump_q = async_queue< sv_close_pump_cfg, int >;
+
+        using sv_close_pump_t = event_pump<
+            pump_default_cfg< task_ctx, task< void > >,
+            sv_close_pump_q,
+            kept_handler& >;
+}  // namespace
+
+TEST_CASE( "async_queue - an item that leaves serves the queue where a producer or close() waits" )
+{
+        static_assert( !async_queue< minimal_cfg, int >::_traits::serves_takes );
+        static_assert( !async_queue< pop_only_cfg, int >::_traits::serves_takes );
+        static_assert( !async_queue< cancellable_no_close_cfg, int >::_traits::serves_takes );
+        static_assert( sv_push_q::_traits::serves_takes );
+        static_assert( sv_close_q::_traits::serves_takes );
+        static_assert( sv_close_pump_q::_traits::serves_takes );
+        static_assert( q_t::_traits::serves_takes );
+}
+
+TEST_CASE( "async_queue - try_pop() admits a producer parked on a queue that cannot close" )
+{
+        static_assert( !_has_close< sv_push_q > && !_has_pop< sv_push_q > );
+
+        de_mem    mem;
+        sv_push_q q{ mem };
+        int       pushed = 0;
+        mem.limit        = 1;
+
+        CHECK( q.try_push( 1 ) );
+        auto op = q.push( 2 ).connect( de_push_recv{ &pushed } );
+        op.start();
+        CHECK( pushed == 0 );
+        CHECK( q.size() == 1 );
+
+        auto a = q.try_pop();
+        REQUIRE( a );
+        CHECK( a.get< int >() == 1 );
+        CHECK( pushed == 1 );
+        CHECK( q.size() == 1 );
+
+        auto b = q.try_pop();
+        REQUIRE( b );
+        CHECK( b.get< int >() == 2 );
+        CHECK( mem.live == 0 );
+}
+
+TEST_CASE( "async_queue - the last try_pop() completes a close() of a queue with no senders" )
+{
+        static_assert( !_has_pop< sv_close_q > && !_has_push< sv_close_q > );
+
+        de_mem                     mem;
+        sv_close_q                 q{ mem };
+        std::vector< std::string > log;
+
+        CHECK( q.try_push( 1 ) );
+        CHECK( q.try_push( 2 ) );
+        auto close_op = q.close().connect( sig_recv{ &log, "c" } );
+        close_op.start();
+        CHECK( log.empty() );
+
+        CHECK( q.try_pop() );
+        CHECK( log.empty() );
+
+        CHECK( q.try_pop() );
+        CHECK( log == std::vector< std::string >{ "c:value" } );
+        CHECK( !q.try_push( 3 ) );
+}
+
+TEST_CASE( "event_pump - taking the last queued item completes a pending close()" )
+{
+        nd_mem                           tmem;
+        task_ctx                         ctx{ tmem };
+        de_mem                           mem;
+        sv_close_pump_q                  q{ mem };
+        ll_source< unit, set_value_t() > gate;
+        std::vector< std::string >       log, close_log;
+        kept_handler                     h{ &gate, &log };
+        sv_close_pump_t                  p{ ctx, q, h };
+
+        CHECK( q.try_push( 1 ) );
+        CHECK( q.try_push( 2 ) );
+        auto close_op = q.close().connect( sig_recv{ &close_log, "c" } );
+        close_op.start();
+        p.start();
+
+        // The pump takes the first item as it parks; the second is still queued.
+        CHECK( ctx.core.run_once() );
+        CHECK( q.size() == 1 );
+        CHECK( close_log.empty() );
+
+        // Its handler starts and waits at the gate.
+        CHECK( ctx.core.run_once() );
+        CHECK( ctx.core.run_once() );
+        CHECK( log == std::vector< std::string >{ "start:1" } );
+        CHECK( !ctx.core.run_once() );
+
+        // The handler finishes, and the pump is scheduled.
+        open_gate( gate );
+        CHECK( ctx.core.run_once() );
+        CHECK( log == std::vector< std::string >{ "start:1", "done:1" } );
+        CHECK( close_log.empty() );
+
+        // The pump releases the first item and takes the last one as it parks again.
+        CHECK( ctx.core.run_once() );
+        CHECK( q.empty() );
+        CHECK( close_log == std::vector< std::string >{ "c:value" } );
+        CHECK( mem.live == 1 );
+        CHECK( log.size() == 2 );
+
+        CHECK( ctx.core.run_once() );
+        CHECK( ctx.core.run_once() );
+        CHECK( log.back() == "start:2" );
+        open_gate( gate );
+        CHECK( ctx.core.run_once() );
+        CHECK( ctx.core.run_once() );
+        CHECK( log.back() == "done:2" );
+        CHECK( mem.live == 0 );
+        CHECK( !ctx.core.run_once() );
 }
 
 }  // namespace ecor
