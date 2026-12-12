@@ -5312,6 +5312,14 @@ namespace
 
         using sv_push_q = async_queue< sv_push_cfg, int >;
 
+        /// As `sv_push_cfg`, with `pop()`.
+        struct sv_push_pop_cfg : sv_push_cfg
+        {
+                static constexpr async_queue_api pop_api = async_queue_api::parking;
+        };
+
+        using sv_push_pop_q = async_queue< sv_push_pop_cfg, int >;
+
         /// Closeable, with nothing asynchronous: only `close()` waits for an item to leave.
         struct sv_close_cfg : queue_default_cfg< de_mem >
         {
@@ -5363,6 +5371,33 @@ TEST_CASE( "async_queue - try_pop() admits a producer parked on a queue that can
         auto a = q.try_pop();
         REQUIRE( a );
         CHECK( a.get< int >() == 1 );
+        CHECK( pushed == 1 );
+        CHECK( q.size() == 1 );
+
+        auto b = q.try_pop();
+        REQUIRE( b );
+        CHECK( b.get< int >() == 2 );
+        CHECK( mem.live == 0 );
+}
+
+TEST_CASE( "async_queue - pop() admits a producer parked on a queue that cannot close" )
+{
+        static_assert( !_has_close< sv_push_pop_q > && _has_pop< sv_push_pop_q > );
+
+        de_mem                     mem;
+        sv_push_pop_q              q{ mem };
+        std::vector< std::string > log;
+        int                        pushed = 0;
+        mem.limit                         = 1;
+
+        CHECK( q.try_push( 1 ) );
+        auto push_op = q.push( 2 ).connect( de_push_recv{ &pushed } );
+        push_op.start();
+        CHECK( pushed == 0 );
+
+        auto pop_op = q.pop().connect( de_pop_recv{ &log } );
+        pop_op.start();
+        CHECK( log == std::vector< std::string >{ "int:1" } );
         CHECK( pushed == 1 );
         CHECK( q.size() == 1 );
 

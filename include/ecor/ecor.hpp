@@ -7651,9 +7651,9 @@ struct _queue_traits
             "a closeable queue's push_and_wait_signatures must hold set_stopped_t(): a call started "
             "after close() completes with it" );
 
-        /// True when taking an element can complete a `push_and_wait()` call: the queue has
-        /// none, or their `set_value_t` signature takes no argument.
-        static constexpr bool takes_calls = !call || _queue_call_sigs< call_sigs_t >::nullary;
+        /// True when taking an element by itself completes what carried it: the queue has no
+        /// `push_and_wait()` calls, or their `set_value_t` signature takes no argument.
+        static constexpr bool can_take = !call || _queue_call_sigs< call_sigs_t >::nullary;
 
         using core_t = _queue_core< typename CFG::mem_type, CFG::is_closeable >;
 
@@ -7877,7 +7877,7 @@ struct async_queue
         /// across a suspension point does not pin the memory resource. A `push_and_wait()` call
         /// taken this way completes with `set_value()` before this returns.
         [[nodiscard]] typename _traits::variant_t try_pop()
-                requires( !_traits::derived && _traits::takes_calls )
+                requires( !_traits::derived && _traits::can_take )
         {
                 typename _traits::variant_t v;
                 if ( _core._items.empty() )
@@ -7896,7 +7896,7 @@ struct async_queue
         /// `set_stopped()`. A `push_and_wait()` call taken this way completes with `set_value()`
         /// once the receiver returns.
         [[nodiscard]] _queue_pop_sender< async_queue, false > pop() noexcept
-                requires( CFG::pop_api != async_queue_api::try_only && _traits::takes_calls )
+                requires( CFG::pop_api != async_queue_api::try_only && _traits::can_take )
         {
                 return { this };
         }
@@ -7905,7 +7905,7 @@ struct async_queue
         [[nodiscard]] _queue_pop_sender< async_queue, true > pop_value() noexcept
                 requires(
                     !_traits::derived && CFG::pop_api != async_queue_api::try_only &&
-                    _traits::takes_calls )
+                    _traits::can_take )
         {
                 return { this };
         }
