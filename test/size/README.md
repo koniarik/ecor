@@ -21,6 +21,7 @@ Each module in `scenarios/` is a family with its dimensions in its docstring:
 | family | sweeps |
 |---|---|
 | `queue` | every `async_queue` configuration; element types, owning types, queues on one memory |
+| `queue_memory` | a queue over `circular_buffer_memory` and over `fifo_buffer_memory`, by index type; element types, queues, `sizeof` |
 | `pump` | pumps per program, stoppability, handler kinds, element types, owning and derived element types, queue flags |
 | `task` | task configurations, value types, coroutines, awaits per coroutine, what is awaited |
 | `coroutine` | the fixed cost of one coroutine function, as the slope between 1 and 16 coroutines |

@@ -850,6 +850,53 @@ auto t2 = another_task(ctx);
 // No heap allocation, deterministic memory usage
 ```
 
+### FIFO Buffer Memory
+
+`ecor::fifo_buffer_memory<IndexType>` is a ring for blocks that are freed in the order they were
+allocated, which is how one `async_queue` frees its nodes. It stores nothing beside the blocks,
+where `circular_buffer_memory` puts a header of two indices in front of each one to free them in
+any order.
+
+```cpp
+struct sensor_sample { uint64_t time_ms; int celsius; };
+struct sensor_fault { uint8_t code; };
+
+uint8_t sample_buffer[512];
+
+// One resource for one queue.
+ecor::fifo_buffer_memory<uint16_t> sample_mem{std::span{sample_buffer}};
+ecor::async_queue<
+    ecor::queue_default_cfg<ecor::fifo_buffer_memory<uint16_t>>,
+    sensor_sample, sensor_fault> samples{sample_mem};
+
+bool on_sample()
+{
+    // false while the buffer has no room for the node
+    return samples.try_push(sensor_sample{get_time_ms(), read_temperature()});
+}
+
+void drain_samples()
+{
+    while (auto ev = samples.try_pop())
+        ev.visit([](auto& v) { process_message(v); });
+}
+```
+
+> **`deallocate()` takes the oldest live block only.** Anything else is undefined behaviour. A
+> build with asserts stops at it through `ECOR_ASSERT`, unless every older block lies in the
+> alignment padding in front of the freed one.
+
+Only some [`async_queue`](#async-queue---heterogeneous-event-queue) setups free their nodes in that
+order. The others, and anything else freed in another order, need a resource that takes blocks back
+in any order, such as a `circular_buffer_memory`.
+
+Against a `circular_buffer_memory` with the same index type, a queue over `fifo_buffer_memory` takes
+less flash, and each queued element takes less of the buffer by the header that
+`circular_buffer_memory` puts in front of it. A block is never split, so a request is refused when
+neither the room behind the newest block nor the room in front of the oldest one holds it, and a
+request of zero bytes always is. `capacity()` and `used_bytes()` read as on
+`circular_buffer_memory`.
+
 ### Custom Memory Resources
 
 Implement your own memory resource:
@@ -1381,6 +1428,9 @@ ecor::task<void> shutdown(ecor::task_ctx& ctx, ecor::async_arena<ecor::task_ctx,
 - **Two-phase cleanup** — the destroy sender's operation state is freed on a separate
   `run_once()` tick after completion, preventing use-after-free of the op_state during
   stack unwinding.
+- **Frees in any order** — an object goes when its last pointer does, so the memory resource must
+  take blocks back in any order: a `circular_buffer_memory` serves, a `fifo_buffer_memory` does
+  not.
 
 ## Async Queue - Heterogeneous Event Queue
 
@@ -1420,11 +1470,15 @@ void basic_queue()
 }
 ```
 
-A `circular_buffer_memory` suits a queue drained by `pop()` or by one pump: the queue allocates at
-the tail and frees at the head, the order that resource reclaims without fragmenting. With several
-pumps, or a pump beside `pop()`, nodes are freed as each handler finishes, and the space of a node
-freed between two held ones is reused only once every older node, or every newer one, has been
-freed.
+A queue frees its nodes oldest first when it is the only user of its memory resource and is drained
+by `try_pop()`, by `pop()` or `pop_value()`, or by exactly one `event_pump`, which takes the next
+event only once its handler has finished with the one before. A
+[`fifo_buffer_memory`](#fifo-buffer-memory) serves such a queue, and a `circular_buffer_memory`
+reclaims it without fragmenting. It frees them out of order when two consumers hold nodes at once:
+several pumps on the queue, a pump beside `pop()` or `try_pop()`, or a `pop()` receiver that takes
+another element inside `set_value()`. Such a queue needs a `circular_buffer_memory`, where the space
+of a node freed between two held ones is reused only once every older node, or every newer one, has
+been freed.
 
 ### Configuration
 

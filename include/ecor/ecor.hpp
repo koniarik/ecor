@@ -564,6 +564,12 @@ constexpr T _align_idx( uint8_t const* buff, T idx, std::size_t align ) noexcept
         return (T) ( p - buff );
 }
 
+/// Whether `bytes` from offset `at` end at or before `end`, for any `at` and `bytes`.
+constexpr bool _fits_in( std::size_t at, std::size_t bytes, std::size_t end ) noexcept
+{
+        return at <= end && bytes <= end - at;
+}
+
 template < std::size_t N >
 constexpr auto _pick_index_type() noexcept
 {
@@ -869,33 +875,30 @@ private:
             std::size_t          bytes,
             std::size_t          align ) const noexcept
         {
-                std::size_t idx = npos;
-                std::size_t end = 0;  // One past the free region that starts at `idx`.
+                // Non-overflow state, [ ][x][x][x][ ][ ], unless changed below.
+                std::size_t from     = _next;
+                std::size_t end      = buff.size();
+                std::size_t wrap_end = _first;
                 if ( _last == npos ) {
-                        // Empty buffer
                         ECOR_ASSERT( _first == npos && _last == npos );
-                        idx = _align_idx( buff.data(), sizeof( _node ), align );
-                        end = buff.size();
-                } else if ( _first < _next ) {
-                        // Non-overflow state: [ ][x][x][x][ ][ ]
-                        idx = _align_idx(
-                            buff.data(), std::size_t{ _next } + sizeof( _node ), align );
-                        end = buff.size();
-                        if ( idx <= end && end - idx >= bytes )
-                                return static_cast< index_type >( idx - sizeof( _node ) );
-                        // Non-overflow state, but overflow triggered: [ ][ ][ ][x][x][x]
-                        // The free region is the span in front of the oldest block, [idx, _first).
-                        idx = _align_idx( buff.data(), sizeof( _node ), align );
-                        end = _first;
-                } else {  // _first >= _next
-                          // Overflow state: [x][x][ ][ ][x][x]
-                        idx = _align_idx(
-                            buff.data(), std::size_t{ _next } + sizeof( _node ), align );
-                        end = _first;
+                        // A search from the buffer's start tries no second place.
+                        from = 0;
+                } else if ( _first >= _next ) {
+                        // Overflow state: [x][x][ ][ ][x][x]
+                        end      = _first;
+                        wrap_end = 0;
                 }
-                if ( idx <= end && end - idx >= bytes )
-                        return static_cast< index_type >( idx - sizeof( _node ) );
-                return npos;
+                // Must stay a loop: both places share one copy of the code that places a block.
+                for ( ;; ) {
+                        std::size_t const at =
+                            _align_idx( buff.data(), from + sizeof( _node ), align );
+                        if ( _fits_in( at, bytes, end ) )
+                                return static_cast< index_type >( at - sizeof( _node ) );
+                        if ( from == 0 )
+                                return npos;
+                        from = 0;
+                        end  = wrap_end;
+                }
         }
 
         void _set_node( uint8_t* buff, index_type idx, _node const& n ) noexcept
@@ -1091,6 +1094,131 @@ struct circular_buffer_allocator
 
 private:
         circular_buffer_memory< IndexType, Base >* _buffer;
+};
+
+/// Memory resource over a provided buffer for blocks that are freed in the order they were
+/// allocated, such as the nodes of one `async_queue`. The buffer is used as a ring: a block is
+/// placed behind the newest one, or at the buffer's start once the rest of the buffer has no room
+/// for it, and freeing the oldest block gives its bytes back. Nothing is stored with a block, so
+/// a block takes its own bytes and the padding in front of it that its alignment asks for.
+///
+/// deallocate() takes the oldest live block only, with the size and alignment it was allocated
+/// with; anything else is undefined behaviour. `async_queue` states which of its setups free its
+/// nodes in that order.
+///
+/// Usage: `ecor::fifo_buffer_memory< uint16_t > mem{ std::span{ buffer } };`
+///
+/// The template parameters are those of `circular_buffer_memory`:
+/// - `IndexType`: An unsigned integer type that holds any offset into the buffer, its size
+///   included.
+/// - `Base`: An optional base class that can be used for customization.
+///
+template < typename IndexType, typename Base = noop_base >
+struct fifo_buffer_memory : Base
+{
+        static_assert(
+            std::is_unsigned_v< IndexType >,
+            "IndexType must be an unsigned integer type" );
+
+        using index_type = IndexType;
+
+        template < std::size_t N >
+                requires( std::numeric_limits< IndexType >::max() >= N )
+        constexpr fifo_buffer_memory( std::span< uint8_t, N > b ) noexcept
+          : _buff( b )
+        {
+        }
+        template < std::size_t N >
+                requires( std::numeric_limits< IndexType >::max() >= N )
+        constexpr fifo_buffer_memory( uint8_t ( &b )[N] ) noexcept
+          : _buff( b )
+        {
+        }
+
+        /// Returns nullptr, changing nothing, when there is no room or `bytes` is zero.
+        [[nodiscard]] void* allocate( std::size_t bytes, std::size_t align ) noexcept
+        {
+                uint8_t* const b      = _buff.data();
+                index_type*    newest = &_wrapped;
+                std::size_t    limit  = _head;
+                if ( _wrapped == 0 ) {
+                        newest = &_tail;
+                        limit  = _buff.size();
+                }
+                // Must stay a loop: both places share one copy of the code that places a block.
+                for ( ;; ) {
+                        std::size_t const at = _align_idx( b, std::size_t{ *newest }, align );
+                        if ( _fits( at, bytes, limit ) ) {
+                                *newest = static_cast< index_type >( at + bytes );
+                                return b + at;
+                        }
+                        if ( newest == &_wrapped )
+                                return nullptr;
+                        newest = &_wrapped;
+                        limit  = _head;
+                }
+        }
+
+        /// Takes the oldest live block only, with the size and alignment it was allocated with.
+        void deallocate( void* p, std::size_t bytes, std::size_t align ) noexcept
+        {
+                ECOR_ASSERT( _is_oldest( p, bytes, align ) );
+                std::ignore      = align;
+                std::size_t head = _offset_of( p ) + bytes;
+                if ( head == _tail ) {
+                        head     = 0;
+                        _tail    = _wrapped;
+                        _wrapped = 0;
+                }
+                _head = static_cast< index_type >( head );
+        }
+
+        [[nodiscard]] std::size_t capacity() const noexcept
+        {
+                return _buff.size();
+        }
+
+        /// Bytes that are not free, padding included.
+        [[nodiscard]] std::size_t used_bytes() const noexcept
+        {
+                std::size_t const head = _head;
+                if ( _wrapped == 0 )
+                        return _tail - head;
+                return _buff.size() - head + _wrapped;
+        }
+
+        /// Whether `p` can be the oldest live block; exact when all blocks share one alignment.
+        /// Public for testing purposes, but not intended for external use.
+        [[nodiscard]] bool
+        _is_oldest( void const* p, std::size_t bytes, std::size_t align ) const noexcept
+        {
+                uint8_t* const    b  = _buff.data();
+                std::size_t const at = _align_idx( b, std::size_t{ _head }, align );
+                return p == b + at && _fits( at, bytes, _tail );
+        }
+
+        // The live blocks lie in [_head, _tail) and, newer than those, in [0, _wrapped);
+        // all three are zero while no block is live. Public for testing purposes, but not
+        // intended for external use.
+        index_type _head    = 0;
+        index_type _tail    = 0;
+        index_type _wrapped = 0;
+
+private:
+        /// False for an empty block, which would share its address with the next one.
+        [[nodiscard]] static constexpr bool
+        _fits( std::size_t at, std::size_t bytes, std::size_t end ) noexcept
+        {
+                return _fits_in( at, bytes, end ) && bytes != 0;
+        }
+
+        [[nodiscard]] std::size_t _offset_of( void const* p ) const noexcept
+        {
+                return static_cast< std::size_t >(
+                    static_cast< uint8_t const* >( p ) - _buff.data() );
+        }
+
+        std::span< uint8_t > _buff;
 };
 
 // ------------------------------------------------------------------------------
@@ -5864,6 +5992,9 @@ private:
 /// created objects and all internal bookkeeping structures (control blocks, destroy operations)
 /// from the provided memory resource, and deallocates them when they are destroyed.
 ///
+/// Objects are freed as their last `async_ptr` goes, in no particular order, so `Mem` must take
+/// blocks back in any order: a `circular_buffer_memory` serves, a `fifo_buffer_memory` does not.
+///
 /// The resulting operation state from sender returned by objects `async_destroy()` is stored in
 /// memory blocked allocated from the arena's memory resource, and is properly destroyed and
 /// deallocated when the destruction completes.
@@ -7716,11 +7847,16 @@ struct _queue_traits
 ///
 /// Nodes are allocated from the memory resource, so the depth of the queue is bounded by it
 /// rather than by a fixed count, and elements of very different sizes each cost only what they
-/// need. A `circular_buffer_memory` suits a queue drained by `pop()` or by one pump: the queue
-/// allocates at the tail and frees at the head, the order that resource reclaims without
-/// fragmenting. Several pumps free the nodes they hold as each handler finishes, and the space
-/// of a node freed between two held ones is reused only once every older node, or every newer
-/// one, has been freed.
+/// need.
+///
+/// A queue frees its nodes oldest first when it is the only user of its memory resource and is
+/// drained by `try_pop()`, by `pop()` or `pop_value()`, or by one `event_pump`: a
+/// `fifo_buffer_memory` serves it, and a `circular_buffer_memory` reclaims it without fragmenting.
+/// It frees them out of order with several pumps, with a pump beside another consumer, or when a
+/// receiver of `pop()` takes another element inside `set_value()`. Such a queue needs a
+/// `circular_buffer_memory`, where the space of a node freed between two held ones is reused only
+/// once every older node, or every newer one, has been freed.
+///
 /// Configuring `task_memory_resource` as `mem_type` collapses every queue in the program onto
 /// one instantiation of the internals.
 ///

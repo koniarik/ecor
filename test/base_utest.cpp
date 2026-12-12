@@ -2272,6 +2272,31 @@ TEST_CASE( "_align_idx" )
         }
 }
 
+TEST_CASE( "_fits_in" )
+{
+        constexpr std::size_t max = std::numeric_limits< std::size_t >::max();
+
+        CHECK( _fits_in( 0, 0, 0 ) );
+        CHECK( _fits_in( 0, 8, 8 ) );
+        CHECK( _fits_in( 3, 5, 8 ) );
+        CHECK( _fits_in( 8, 0, 8 ) );
+        CHECK_FALSE( _fits_in( 0, 9, 8 ) );
+        CHECK_FALSE( _fits_in( 3, 6, 8 ) );
+        CHECK_FALSE( _fits_in( 9, 0, 8 ) );
+
+        // Offsets and sizes whose sum wraps around.
+        CHECK( _fits_in( 0, max, max ) );
+        CHECK( _fits_in( max, 0, max ) );
+        CHECK_FALSE( _fits_in( 1, max, max ) );
+        CHECK_FALSE( _fits_in( max, 1, max ) );
+        CHECK_FALSE( _fits_in( max, 1, 8 ) );
+        CHECK_FALSE( _fits_in( 1, max, 8 ) );
+        CHECK_FALSE( _fits_in( 8, max - 7, 16 ) );
+        CHECK_FALSE( _fits_in( 9, max - 7, 16 ) );
+
+        static_assert( _fits_in( 2, 2, 4 ) && !_fits_in( 2, 3, 4 ) );
+}
+
 /// The elements of `range`, for a CAPTURE of a container doctest cannot print.
 template < typename Range >
 static std::string to_text( Range const& range )
@@ -4692,6 +4717,1850 @@ TEST_CASE( "circular_buffer_memory stress test" )
 
                 CHECK( allocated_blocks.empty() );
         }
+}
+
+// ============================================================================
+// fifo_buffer_memory
+// ============================================================================
+
+// A fifo_buffer_memory over a buffer of its own, which starts `Skew` bytes behind an address
+// that max_align divides. It keeps the live blocks in allocation order, each filled by
+// fill_block(), and names a block by the offset of its data in the buffer. What the resource
+// has to do follows from the live blocks and from the offset the search for each one's place
+// began at. Every call is checked against that: the place of a new block, the resource's three
+// offsets, used_bytes(), the blocks _is_oldest() accepts, and that the resource wrote nothing.
+template < typename IndexType, std::size_t N, std::size_t Skew = 0 >
+struct checked_fifo
+{
+        using mem_type     = fifo_buffer_memory< IndexType, noop_base >;
+        using storage_type = std::array< uint8_t, Skew + N + 64 >;
+
+        static constexpr std::size_t size      = N;
+        static constexpr std::size_t skew      = Skew;
+        static constexpr std::size_t max_align = 64;
+        // What alloc() returns when the resource has no room.
+        static constexpr std::size_t refused = std::numeric_limits< std::size_t >::max();
+
+        // The buffer, with `Skew` bytes in front of it and 64 behind it.
+        alignas( max_align ) storage_type storage;
+        // What the test has written into the storage.
+        storage_type written;
+        mem_type     mem{ std::span< uint8_t, N >{ storage.data() + Skew, N } };
+        // In allocation order.
+        std::vector< allocated_block > live;
+        // For each live block, the offset the search for its place began at: the end of the
+        // block allocated before it, or zero for a block at the buffer's start.
+        std::vector< std::size_t > searched_from;
+        int                        next_id = 0;
+        int                        calls   = 0;
+        // True during a call and for good once a check has failed in one: the resource is not
+        // called again then.
+        bool failed = false;
+
+        checked_fifo()
+        {
+                storage.fill( 0xEE );
+                written = storage;
+        }
+
+        checked_fifo( checked_fifo const& )            = delete;
+        checked_fifo& operator=( checked_fifo const& ) = delete;
+
+        [[nodiscard]] std::size_t head() const
+        {
+                return mem._head;
+        }
+
+        [[nodiscard]] std::size_t tail() const
+        {
+                return mem._tail;
+        }
+
+        [[nodiscard]] std::size_t wrapped() const
+        {
+                return mem._wrapped;
+        }
+
+        [[nodiscard]] std::size_t used() const
+        {
+                return mem.used_bytes();
+        }
+
+        [[nodiscard]] std::size_t offset_of( allocated_block const& block ) const
+        {
+                return static_cast< std::size_t >(
+                    static_cast< uint8_t const* >( block.ptr ) - ( storage.data() + Skew ) );
+        }
+
+        [[nodiscard]] std::size_t end_of( allocated_block const& block ) const
+        {
+                return offset_of( block ) + block.size;
+        }
+
+        // Whether the newest block lies at the buffer's start, in front of the oldest one.
+        [[nodiscard]] bool is_wrapped() const
+        {
+                return !live.empty() && offset_of( live.back() ) < offset_of( live.front() );
+        }
+
+        // First offset at or behind `from` whose address `align` divides.
+        [[nodiscard]] std::size_t aligned_from( std::size_t from, std::size_t align ) const
+        {
+                auto const start = reinterpret_cast< std::uintptr_t >( storage.data() ) + Skew;
+                while ( ( start + from ) % align != 0 )
+                        ++from;
+                return from;
+        }
+
+        // Offset of a block's data, `refused` for none, and the offset the search for that
+        // place began at.
+        struct place
+        {
+                std::size_t at;
+                std::size_t from;
+        };
+
+        // Where a new block goes: behind the newest block where it fits in front of the
+        // buffer's end or, once blocks lie at the buffer's start, in front of where the search
+        // for the oldest block began; else at the buffer's start, in front of that offset.
+        [[nodiscard]] place expected_place( std::size_t bytes, std::size_t align ) const
+        {
+                auto const fit = [&]( std::size_t from, std::size_t limit ) {
+                        std::size_t const at   = aligned_from( from, align );
+                        bool const        fits = bytes != 0 && at <= limit && bytes <= limit - at;
+                        return place{ fits ? at : refused, from };
+                };
+                if ( live.empty() )
+                        return fit( 0, N );
+                if ( is_wrapped() )
+                        return fit( end_of( live.back() ), searched_from.front() );
+                place const behind = fit( end_of( live.back() ), N );
+                return behind.at != refused ? behind : fit( 0, searched_from.front() );
+        }
+
+        // Index of the newest of the blocks that lie behind the oldest one in the buffer.
+        [[nodiscard]] std::size_t last_behind_oldest() const
+        {
+                std::size_t i = 0;
+                while ( i + 1 < live.size() && offset_of( live[i + 1] ) > offset_of( live[i] ) )
+                        ++i;
+                return i;
+        }
+
+        // The resource's _head, _tail and _wrapped.
+        [[nodiscard]] std::array< std::size_t, 3 > expected_offsets() const
+        {
+                if ( live.empty() )
+                        return { 0, 0, 0 };
+                return {
+                    searched_from.front(),
+                    end_of( live[last_behind_oldest()] ),
+                    is_wrapped() ? end_of( live.back() ) : 0 };
+        }
+
+        // Each block with the bytes between it and where the search for its place began, and
+        // the bytes left over at the buffer's end once a block lies at its start.
+        [[nodiscard]] std::size_t expected_used() const
+        {
+                std::size_t used = 0;
+                for ( std::size_t i = 0; i < live.size(); ++i )
+                        used += end_of( live[i] ) - searched_from[i];
+                if ( is_wrapped() )
+                        used += N - end_of( live[last_behind_oldest()] );
+                return used;
+        }
+
+        // Offset of the new block's data, `refused` when the resource has no room.
+        std::size_t alloc( std::size_t bytes, std::size_t align = 1 )
+        {
+                std::string const context = enter();
+                REQUIRE_MESSAGE(
+                    align <= max_align,
+                    context << ": the storage is aligned for no more than max_align" );
+                place const      expected = expected_place( bytes, align );
+                std::array const before{ head(), tail(), wrapped() };
+                void*            p  = mem.allocate( bytes, align );
+                std::size_t      at = refused;
+                if ( p ) {
+                        auto const addr = reinterpret_cast< std::uintptr_t >( p );
+                        auto const start =
+                            reinterpret_cast< std::uintptr_t >( storage.data() ) + Skew;
+                        REQUIRE_MESSAGE(
+                            ( addr >= start && bytes <= N && addr - start <= N - bytes ),
+                            context << ": the block lies outside the buffer" );
+                        at = addr - start;
+                } else {
+                        REQUIRE_MESSAGE(
+                            ( before == std::array{ head(), tail(), wrapped() } ),
+                            context << ": a refused request changed the resource" );
+                }
+                REQUIRE_MESSAGE(
+                    at == expected.at,
+                    context << ": the block is at " << at << ", expected at " << expected.at );
+                if ( p ) {
+                        live.emplace_back( p, bytes, align, next_id++ );
+                        searched_from.push_back( expected.from );
+                        fill_block( live.back() );
+                        std::memcpy( written.data() + Skew + at, p, bytes );
+                }
+                leave( context );
+                return at;
+        }
+
+        // Frees the oldest live block, whose data starts at offset `at`.
+        void release( std::size_t at )
+        {
+                std::string const context = enter();
+                REQUIRE_MESSAGE( !live.empty(), context << ": no block is live" );
+                allocated_block const block = live.front();
+                REQUIRE_MESSAGE(
+                    offset_of( block ) == at,
+                    context << ": the oldest live block is at " << offset_of( block ) << ", not at "
+                            << at );
+                // What its user leaves in a block must not matter to the resource.
+                std::memset( block.ptr, block.id % 2 == 0 ? 0x00 : 0xFF, block.size );
+                std::memcpy( written.data() + Skew + at, block.ptr, block.size );
+                mem.deallocate( block.ptr, block.size, block.align );
+                live.erase( live.begin() );
+                searched_from.erase( searched_from.begin() );
+                REQUIRE_MESSAGE(
+                    !mem._is_oldest( block.ptr, block.size, block.align ),
+                    context << ": a freed block passes for the oldest live one" );
+                leave( context );
+        }
+
+        // Frees the oldest live block and returns the offset of its data.
+        std::size_t release_oldest()
+        {
+                REQUIRE( !live.empty() );
+                std::size_t const at = offset_of( live.front() );
+                release( at );
+                return at;
+        }
+
+        // Makes `other`, a ring that has not been used, a copy of this one.
+        void copy_to( checked_fifo& other ) const
+        {
+                other.storage      = storage;
+                other.written      = written;
+                other.mem._head    = mem._head;
+                other.mem._tail    = mem._tail;
+                other.mem._wrapped = mem._wrapped;
+                other.live         = live;
+                for ( auto& block : other.live )
+                        block.ptr = other.storage.data() +
+                                    ( static_cast< uint8_t const* >( block.ptr ) - storage.data() );
+                other.searched_from = searched_from;
+                other.next_id       = next_id;
+                other.calls         = calls;
+        }
+
+private:
+        // Names the call in the messages of its checks.
+        std::string enter()
+        {
+                std::string context = "call " + std::to_string( ++calls );
+                REQUIRE_MESSAGE( !failed, context << ": the ring has failed a check before" );
+                failed = true;
+                return context;
+        }
+
+        // Checks the resource against its live blocks. The first thing found wrong ends the
+        // test case.
+        void leave( std::string const& context )
+        {
+                auto const expect = [&]( bool ok, auto const&... what ) {
+                        if ( ok )
+                                return;
+                        std::ostringstream os;
+                        ( os << ... << what );
+                        FAIL( context << ": " << os.str() );
+                };
+
+                // 1. The resource wrote nothing, into its buffer or around it, so every block
+                // holds what the test left in it.
+                expect( storage == written, "the resource wrote into its buffer or around it" );
+                for ( auto const& block : live )
+                        expect( block_intact( block ), "Block ", block.id, " was overwritten" );
+
+                // 2. Each block lies in the buffer, at the first address its alignment allows
+                // behind the offset the search for its place began at.
+                for ( std::size_t i = 0; i < live.size(); ++i ) {
+                        auto const& block = live[i];
+                        expect( block.size != 0, "Block ", block.id, " is empty" );
+                        expect( end_of( block ) <= N, "Block ", block.id, " out of bounds" );
+                        expect(
+                            is_aligned( block.ptr, block.align ),
+                            "Block ",
+                            block.id,
+                            " misaligned" );
+                        expect(
+                            offset_of( block ) == aligned_from( searched_from[i], block.align ),
+                            "Block ",
+                            block.id,
+                            " is not the first aligned address behind ",
+                            searched_from[i] );
+                }
+
+                // 3. Counted around the ring from where the search for the oldest block began,
+                // the blocks follow each other in allocation order and end within one lap. No
+                // two of them overlap then.
+                if ( !live.empty() ) {
+                        std::size_t const origin = searched_from.front();
+                        std::size_t       lap    = 0;
+                        for ( std::size_t i = 0; i < live.size(); ++i ) {
+                                std::size_t const from = searched_from[i];
+                                if ( i != 0 ) {
+                                        expect(
+                                            from == end_of( live[i - 1] ) || from == 0,
+                                            "Block ",
+                                            live[i].id,
+                                            " follows neither the block before it nor the "
+                                            "buffer's start" );
+                                        std::size_t const from_lap =
+                                            from > origin ? from - origin : from + N - origin;
+                                        expect(
+                                            from_lap >= lap,
+                                            "Block ",
+                                            live[i].id,
+                                            " starts in front of the end of block ",
+                                            live[i - 1].id );
+                                        lap = from_lap;
+                                }
+                                lap += end_of( live[i] ) - from;
+                        }
+                        expect( lap <= N, "the blocks take more than one lap" );
+                }
+
+                // 4. The resource's offsets and what it reports as used.
+                std::array const offsets{ head(), tail(), wrapped() };
+                expect(
+                    offsets == expected_offsets(),
+                    "_head, _tail and _wrapped are ",
+                    to_text( offsets ),
+                    ", expected ",
+                    to_text( expected_offsets() ) );
+                expect(
+                    used() == expected_used(),
+                    "used_bytes() is ",
+                    used(),
+                    ", expected ",
+                    expected_used() );
+                expect( mem.capacity() == N, "capacity() is ", mem.capacity() );
+
+                // 5. The oldest block passes for the oldest one. A younger block does only if
+                // it starts less than its alignment behind where the search for the oldest one
+                // began, which leaves every older block in the padding in front of it.
+                for ( std::size_t i = 0; i < live.size(); ++i ) {
+                        auto const&       block  = live[i];
+                        std::size_t const origin = searched_from.front();
+                        std::size_t const at     = offset_of( block );
+                        bool const passes = i == 0 || ( at >= origin && at - origin < block.align );
+                        expect(
+                            mem._is_oldest( block.ptr, block.size, block.align ) == passes,
+                            "Block ",
+                            block.id,
+                            passes ? " does not pass" : " passes",
+                            " for the oldest live block" );
+                }
+                if ( live.empty() )
+                        expect(
+                            !mem._is_oldest( storage.data() + Skew, 1, 1 ),
+                            "a block passes for the oldest one of an empty ring" );
+                failed = false;
+        }
+};
+
+struct fifo_tagged_base
+{
+        int tag = 7;
+};
+
+TEST_CASE( "fifo_buffer_memory - a memory resource with the index type and the base it is given" )
+{
+        static_assert( memory_resource< fifo_buffer_memory< uint8_t > > );
+        static_assert( memory_resource< fifo_buffer_memory< std::size_t, fifo_tagged_base > > );
+        static_assert( std::same_as< fifo_buffer_memory< uint16_t >::index_type, uint16_t > );
+        static_assert( std::derived_from< fifo_buffer_memory< uint16_t >, noop_base > );
+        static_assert( std::derived_from<
+                       fifo_buffer_memory< uint16_t, fifo_tagged_base >,
+                       fifo_tagged_base > );
+
+        // The index type holds every offset into the buffer, its size included.
+        using u8_mem  = fifo_buffer_memory< uint8_t >;
+        using u16_mem = fifo_buffer_memory< uint16_t >;
+        static_assert( std::constructible_from< u8_mem, std::span< uint8_t, 255 > > );
+        static_assert( !std::constructible_from< u8_mem, std::span< uint8_t, 256 > > );
+        static_assert( std::constructible_from< u8_mem, uint8_t ( & )[255] > );
+        static_assert( !std::constructible_from< u8_mem, uint8_t ( & )[256] > );
+        static_assert( std::constructible_from< u16_mem, std::span< uint8_t, 65535 > > );
+        static_assert( !std::constructible_from< u16_mem, std::span< uint8_t, 65536 > > );
+        static_assert( !std::constructible_from< u16_mem, std::span< uint8_t > > );
+        static_assert(
+            std::constructible_from< fifo_buffer_memory< std::size_t >, std::span< uint8_t > > );
+
+        static_assert( sizeof( u8_mem ) <= sizeof( circular_buffer_memory< uint8_t > ) );
+        static_assert( sizeof( u16_mem ) <= sizeof( circular_buffer_memory< uint16_t > ) );
+
+        uint8_t                                         buffer[32];
+        fifo_buffer_memory< uint8_t, fifo_tagged_base > mem{ buffer };
+        CHECK( mem.tag == 7 );
+        CHECK( mem.capacity() == 32 );
+        CHECK( mem.used_bytes() == 0 );
+        void* p = mem.allocate( 4, 1 );
+        CHECK( p == buffer );
+        CHECK( mem.used_bytes() == 4 );
+        mem.deallocate( p, 4, 1 );
+        CHECK( mem.used_bytes() == 0 );
+}
+
+TEST_CASE( "fifo_buffer_memory - blocks lie one behind the other and go oldest first" )
+{
+        checked_fifo< uint8_t, 64 > ring;
+
+        CHECK( ring.alloc( 8 ) == 0 );
+        CHECK( ring.alloc( 3 ) == 8 );
+        CHECK( ring.alloc( 16 ) == 11 );
+        CHECK( ring.head() == 0 );
+        CHECK( ring.tail() == 27 );
+        CHECK( ring.wrapped() == 0 );
+        CHECK( ring.used() == 27 );
+
+        ring.release( 0 );
+        CHECK( ring.head() == 8 );
+        CHECK( ring.tail() == 27 );
+        CHECK( ring.used() == 19 );
+
+        // A block that fits behind the newest one goes there, whatever is free in front of the
+        // oldest one.
+        CHECK( ring.alloc( 5 ) == 27 );
+        ring.release( 8 );
+        ring.release( 11 );
+        CHECK( ring.head() == 27 );
+        CHECK( ring.tail() == 32 );
+        CHECK( ring.used() == 5 );
+
+        ring.release( 27 );
+        CHECK( ring.head() == 0 );
+        CHECK( ring.tail() == 0 );
+        CHECK( ring.used() == 0 );
+}
+
+TEST_CASE(
+    "fifo_buffer_memory - a block that ends at the buffer's end fits, a larger one does not" )
+{
+        checked_fifo< uint8_t, 64 > ring;
+
+        CHECK( ring.alloc( 40 ) == 0 );
+        CHECK( ring.alloc( 25 ) == ring.refused );
+        CHECK( ring.alloc( 24 ) == 40 );
+        CHECK( ring.tail() == 64 );
+        CHECK( ring.used() == 64 );
+
+        // Nothing has been freed, so there is no room at the buffer's start either.
+        CHECK( ring.alloc( 1 ) == ring.refused );
+
+        ring.release( 0 );
+        CHECK( ring.head() == 40 );
+        CHECK( ring.used() == 24 );
+        ring.release( 40 );
+        CHECK( ring.used() == 0 );
+
+        // One block takes the whole buffer.
+        CHECK( ring.alloc( 65 ) == ring.refused );
+        CHECK( ring.alloc( 64 ) == 0 );
+        CHECK( ring.alloc( 1 ) == ring.refused );
+        ring.release( 0 );
+        CHECK( ring.used() == 0 );
+}
+
+TEST_CASE( "fifo_buffer_memory - a block wraps to the buffer's start once the end has no room" )
+{
+        checked_fifo< uint8_t, 64 > ring;
+
+        CHECK( ring.alloc( 20 ) == 0 );
+        CHECK( ring.alloc( 20 ) == 20 );
+        CHECK( ring.alloc( 20 ) == 40 );
+        ring.release( 0 );
+        CHECK( ring.head() == 20 );
+
+        // Four bytes are left at the buffer's end, twenty at its start.
+        CHECK( ring.alloc( 21 ) == ring.refused );
+        CHECK( ring.alloc( 5 ) == 0 );
+        CHECK( ring.head() == 20 );
+        CHECK( ring.tail() == 60 );
+        CHECK( ring.wrapped() == 5 );
+        // The four bytes left over at the buffer's end are in use with the blocks.
+        CHECK( ring.used() == 49 );
+
+        // The next blocks follow the wrapped one, though four bytes would fit at the end: a
+        // block there would be freed before the older one at the start.
+        CHECK( ring.alloc( 4 ) == 5 );
+        CHECK( ring.alloc( 12 ) == ring.refused );
+        // A block that ends where the oldest one begins fills the ring.
+        CHECK( ring.alloc( 11 ) == 9 );
+        CHECK( ring.wrapped() == 20 );
+        CHECK( ring.used() == 64 );
+        CHECK( ring.alloc( 1 ) == ring.refused );
+
+        // The oldest block makes room behind the wrapped ones.
+        ring.release( 20 );
+        CHECK( ring.head() == 40 );
+        CHECK( ring.used() == 44 );
+        CHECK( ring.alloc( 21 ) == ring.refused );
+        CHECK( ring.alloc( 20 ) == 20 );
+        CHECK( ring.alloc( 1 ) == ring.refused );
+
+        // With the last block in front of the buffer's end gone, the blocks at the start are
+        // the oldest ones and the bytes at the end are free again.
+        ring.release( 40 );
+        CHECK( ring.head() == 0 );
+        CHECK( ring.tail() == 40 );
+        CHECK( ring.wrapped() == 0 );
+        CHECK( ring.used() == 40 );
+        CHECK( ring.alloc( 25 ) == ring.refused );
+        CHECK( ring.alloc( 24 ) == 40 );
+        CHECK( ring.used() == 64 );
+
+        for ( std::size_t const at : { 0U, 5U, 9U, 20U, 40U } )
+                ring.release( at );
+        CHECK( ring.used() == 0 );
+}
+
+TEST_CASE( "fifo_buffer_memory - a block larger than each free part is refused" )
+{
+        checked_fifo< uint8_t, 64 > ring;
+
+        CHECK( ring.alloc( 20 ) == 0 );
+        CHECK( ring.alloc( 24 ) == 20 );
+        ring.release( 0 );
+
+        // Twenty bytes are free at the buffer's end and twenty at its start.
+        CHECK( ring.used() == 24 );
+        CHECK( ring.alloc( 21 ) == ring.refused );
+        CHECK( ring.alloc( 20 ) == 44 );
+        CHECK( ring.alloc( 21 ) == ring.refused );
+        CHECK( ring.alloc( 20 ) == 0 );
+        CHECK( ring.used() == 64 );
+        CHECK( ring.alloc( 1 ) == ring.refused );
+
+        ring.release( 20 );
+        ring.release( 44 );
+        ring.release( 0 );
+        CHECK( ring.used() == 0 );
+}
+
+TEST_CASE( "fifo_buffer_memory - an emptied ring starts over at the buffer's start" )
+{
+        checked_fifo< uint8_t, 64 > ring;
+
+        // Emptied while the blocks lie one behind the other.
+        CHECK( ring.alloc( 10 ) == 0 );
+        CHECK( ring.alloc( 30 ) == 10 );
+        ring.release( 0 );
+        ring.release( 10 );
+        CHECK( ring.head() == 0 );
+        CHECK( ring.tail() == 0 );
+        // The whole buffer is one free part again.
+        CHECK( ring.alloc( 64 ) == 0 );
+        ring.release( 0 );
+
+        // Emptied after a block wrapped.
+        CHECK( ring.alloc( 30 ) == 0 );
+        CHECK( ring.alloc( 30 ) == 30 );
+        ring.release( 0 );
+        CHECK( ring.alloc( 10 ) == 0 );
+        CHECK( ring.wrapped() == 10 );
+        ring.release( 30 );
+        CHECK( ring.head() == 0 );
+        CHECK( ring.tail() == 10 );
+        CHECK( ring.wrapped() == 0 );
+        ring.release( 0 );
+        CHECK( ring.head() == 0 );
+        CHECK( ring.tail() == 0 );
+        CHECK( ring.alloc( 64 ) == 0 );
+        ring.release( 0 );
+        CHECK( ring.used() == 0 );
+}
+
+TEST_CASE_TEMPLATE(
+    "fifo_buffer_memory - a full ring takes a block for each one it gives back",
+    Index,
+    uint8_t,
+    uint16_t,
+    uint32_t,
+    std::size_t )
+{
+        // Eight blocks fill the buffer.
+        {
+                checked_fifo< Index, 64 > ring;
+                for ( std::size_t i = 0; i < 8; ++i )
+                        CHECK( ring.alloc( 8 ) == 8 * i );
+                CHECK( ring.used() == 64 );
+                for ( std::size_t i = 0; i < 40; ++i ) {
+                        CAPTURE( i );
+                        CHECK( ring.alloc( 1 ) == ring.refused );
+                        ring.release( 8 * ( i % 8 ) );
+                        CHECK( ring.used() == 56 );
+                        CHECK( ring.alloc( 9 ) == ring.refused );
+                        CHECK( ring.alloc( 8 ) == 8 * ( i % 8 ) );
+                        CHECK( ring.used() == 64 );
+                }
+        }
+
+        // Six blocks leave four bytes at the buffer's end, which are in use while a block lies
+        // at the buffer's start.
+        {
+                checked_fifo< Index, 100 > ring;
+                for ( std::size_t i = 0; i < 6; ++i )
+                        CHECK( ring.alloc( 16 ) == 16 * i );
+                CHECK( ring.used() == 96 );
+                for ( std::size_t i = 0; i < 30; ++i ) {
+                        CAPTURE( i );
+                        CHECK( ring.alloc( 5 ) == ring.refused );
+                        ring.release( 16 * ( i % 6 ) );
+                        // Sixteen bytes are free in front of the oldest block, or twenty at the
+                        // buffer's end once the oldest block is the one at its start.
+                        CHECK( ring.alloc( 21 ) == ring.refused );
+                        CHECK( ring.alloc( 16 ) == 16 * ( i % 6 ) );
+                        CHECK( ring.used() == ( i % 6 == 5 ? 96U : 100U ) );
+                }
+        }
+}
+
+TEST_CASE(
+    "fifo_buffer_memory - blocks given back within a bounded number of allocations never "
+    "exhaust the ring" )
+{
+        // No block outlives `window` allocations, its own included, so at most `window` blocks
+        // and the bytes left over at a wrap lie between the oldest live block and free space. A
+        // buffer of two blocks more always has room for the next one, behind the newest block or
+        // at the buffer's start.
+        constexpr std::size_t window    = 12;
+        constexpr std::size_t max_block = 24;
+        constexpr std::size_t max_align = 8;
+        // Bytes that hold any block with the padding in front of it.
+        constexpr std::size_t block_room = max_block + max_align - 1;
+        checked_fifo< uint16_t, ( window + 2 ) * block_room > ring;
+        std::minstd_rand                                      rng{ 11 };
+        int                                                   forced = 0;
+
+        for ( int step = 0; step < 5000; ++step ) {
+                CAPTURE( step );
+                for ( auto done = rng() % 3; done > 0 && !ring.live.empty(); --done )
+                        ring.release_oldest();
+                while ( ring.live.size() >= window ) {
+                        ring.release_oldest();
+                        ++forced;
+                }
+                std::size_t const align = std::size_t{ 1 } << ( rng() % 4 );
+                REQUIRE( ring.alloc( 1 + rng() % max_block, align ) != ring.refused );
+                CHECK( ring.used() <= ( window + 1 ) * block_room );
+        }
+        CHECK( forced > 0 );
+}
+
+TEST_CASE( "fifo_buffer_memory - the padding in front of an aligned block is in use with it" )
+{
+        checked_fifo< uint8_t, 200 > ring;
+
+        CHECK( ring.alloc( 3, 1 ) == 0 );
+        CHECK( ring.alloc( 4, 8 ) == 8 );
+        CHECK( ring.alloc( 1, 1 ) == 12 );
+        CHECK( ring.alloc( 8, 16 ) == 16 );
+        CHECK( ring.alloc( 2, 2 ) == 24 );
+        CHECK( ring.alloc( 5, 64 ) == 64 );
+        CHECK( ring.alloc( 1, 4 ) == 72 );
+        CHECK( ring.used() == 73 );
+
+        // Free space starts behind a freed block: the padding in front of the next one comes
+        // back with that one.
+        ring.release( 0 );
+        CHECK( ring.head() == 3 );
+        CHECK( ring.used() == 70 );
+        ring.release( 8 );
+        CHECK( ring.head() == 12 );
+        CHECK( ring.used() == 61 );
+        ring.release( 12 );
+        ring.release( 16 );
+        ring.release( 24 );
+        // The 38 bytes in front of the block at 64 and the 3 in front of the one at 72.
+        CHECK( ring.head() == 26 );
+        CHECK( ring.used() == 47 );
+        ring.release( 64 );
+        CHECK( ring.head() == 69 );
+        CHECK( ring.used() == 4 );
+        ring.release( 72 );
+        CHECK( ring.used() == 0 );
+}
+
+TEST_CASE( "fifo_buffer_memory - a wrapped block ends in front of the oldest block's padding" )
+{
+        checked_fifo< uint8_t, 64 > ring;
+
+        CHECK( ring.alloc( 10, 1 ) == 0 );
+        CHECK( ring.alloc( 6, 16 ) == 16 );
+        CHECK( ring.alloc( 40, 1 ) == 22 );
+        ring.release( 0 );
+        CHECK( ring.head() == 10 );
+
+        // The six bytes of padding in front of the oldest block stay out of reach until it
+        // goes.
+        CHECK( ring.alloc( 11 ) == ring.refused );
+        CHECK( ring.alloc( 10 ) == 0 );
+        CHECK( ring.used() == 64 );
+        CHECK( ring.alloc( 1 ) == ring.refused );
+
+        ring.release( 16 );
+        CHECK( ring.head() == 22 );
+        CHECK( ring.alloc( 13 ) == ring.refused );
+        // An aligned block behind the wrapped one, with two bytes of padding in front of it.
+        CHECK( ring.alloc( 10, 4 ) == 12 );
+        CHECK( ring.wrapped() == 22 );
+        CHECK( ring.used() == 64 );
+
+        ring.release( 22 );
+        CHECK( ring.head() == 0 );
+        CHECK( ring.tail() == 22 );
+        CHECK( ring.used() == 22 );
+        ring.release( 0 );
+        // The padding in front of the block at 12 is still in use.
+        CHECK( ring.head() == 10 );
+        CHECK( ring.used() == 12 );
+        ring.release( 12 );
+        CHECK( ring.used() == 0 );
+}
+
+using fifo_skewed_1  = checked_fifo< uint8_t, 64, 1 >;
+using fifo_skewed_3  = checked_fifo< uint8_t, 64, 3 >;
+using fifo_skewed_7  = checked_fifo< uint16_t, 64, 7 >;
+using fifo_skewed_13 = checked_fifo< uint32_t, 64, 13 >;
+
+TEST_CASE_TEMPLATE(
+    "fifo_buffer_memory - a buffer that starts at an unaligned address",
+    Ring,
+    fifo_skewed_1,
+    fifo_skewed_3,
+    fifo_skewed_7,
+    fifo_skewed_13 )
+{
+        Ring ring;
+        // Offset of the first address in the buffer that eight divides.
+        std::size_t const pad = 8 - Ring::skew % 8;
+
+        // The padding in front of the first block is in use with it.
+        CHECK( ring.alloc( 8, 8 ) == pad );
+        CHECK( ring.head() == 0 );
+        CHECK( ring.used() == pad + 8 );
+        CHECK( ring.alloc( 40, 1 ) == pad + 8 );
+        ring.release( pad );
+        CHECK( ring.head() == pad + 8 );
+        CHECK( ring.alloc( 8, 8 ) == pad + 48 );
+
+        // An aligned block at the buffer's start lies behind the same padding, and may end
+        // where the search for the oldest block began.
+        CHECK( ring.alloc( 16, 8 ) == ring.refused );
+        CHECK( ring.alloc( 8, 8 ) == pad );
+        CHECK( ring.wrapped() == pad + 8 );
+        CHECK( ring.used() == 64 );
+        CHECK( ring.alloc( 1 ) == ring.refused );
+
+        ring.release( pad + 8 );
+        CHECK( ring.alloc( 1, 1 ) == pad + 8 );
+        CHECK( ring.alloc( 8, 8 ) == pad + 16 );
+
+        // The block at the start becomes the oldest one, with its padding.
+        ring.release( pad + 48 );
+        CHECK( ring.head() == 0 );
+        CHECK( ring.tail() == pad + 24 );
+        CHECK( ring.used() == pad + 24 );
+        ring.release( pad );
+        CHECK( ring.head() == pad + 8 );
+        ring.release( pad + 8 );
+        ring.release( pad + 16 );
+        CHECK( ring.used() == 0 );
+
+        // No address in a buffer of this size satisfies the alignment.
+        checked_fifo< uint8_t, 1, 1 > one;
+        CHECK( one.alloc( 1, 2 ) == one.refused );
+        CHECK( one.alloc( 1, 1 ) == 0 );
+        one.release( 0 );
+}
+
+TEST_CASE_TEMPLATE(
+    "fifo_buffer_memory - buffers of no byte, of one and of three",
+    Index,
+    uint8_t,
+    uint16_t,
+    uint32_t )
+{
+        checked_fifo< Index, 0 > none;
+        CHECK( none.alloc( 1 ) == none.refused );
+        CHECK( none.alloc( 0 ) == none.refused );
+
+        checked_fifo< Index, 1 > one;
+        CHECK( one.alloc( 2 ) == one.refused );
+        CHECK( one.alloc( 1 ) == 0 );
+        CHECK( one.used() == 1 );
+        CHECK( one.alloc( 1 ) == one.refused );
+        one.release( 0 );
+        CHECK( one.alloc( 1 ) == 0 );
+        one.release( 0 );
+        CHECK( one.used() == 0 );
+
+        checked_fifo< Index, 3 > three;
+        CHECK( three.alloc( 2 ) == 0 );
+        CHECK( three.alloc( 2 ) == three.refused );
+        CHECK( three.alloc( 1 ) == 2 );
+        CHECK( three.alloc( 1 ) == three.refused );
+        three.release( 0 );
+        CHECK( three.alloc( 3 ) == three.refused );
+        // The wrapped block ends where the oldest one begins.
+        CHECK( three.alloc( 2 ) == 0 );
+        CHECK( three.used() == 3 );
+        CHECK( three.alloc( 1 ) == three.refused );
+        three.release( 2 );
+        CHECK( three.head() == 0 );
+        CHECK( three.tail() == 2 );
+        CHECK( three.alloc( 1 ) == 2 );
+        three.release( 0 );
+        three.release( 2 );
+        CHECK( three.used() == 0 );
+}
+
+TEST_CASE_TEMPLATE(
+    "fifo_buffer_memory - a buffer as large as its index type allows",
+    Index,
+    uint8_t,
+    uint16_t )
+{
+        constexpr std::size_t       size = std::numeric_limits< Index >::max();
+        checked_fifo< Index, size > ring;
+        std::size_t const           half = size / 2;
+
+        // One block takes the buffer and ends at the largest offset the index type holds.
+        CHECK( ring.alloc( size ) == 0 );
+        CHECK( ring.tail() == size );
+        CHECK( ring.used() == size );
+        CHECK( ring.alloc( 1 ) == ring.refused );
+        ring.release( 0 );
+        CHECK( ring.used() == 0 );
+
+        CHECK( ring.alloc( half ) == 0 );
+        CHECK( ring.alloc( size - half ) == half );
+        CHECK( ring.tail() == size );
+        ring.release( 0 );
+
+        // Blocks wrap and fill the ring up to the oldest block.
+        CHECK( ring.alloc( half - 10 ) == 0 );
+        CHECK( ring.alloc( 11 ) == ring.refused );
+        CHECK( ring.alloc( 10 ) == half - 10 );
+        CHECK( ring.wrapped() == half );
+        CHECK( ring.used() == size );
+        ring.release( half );
+        CHECK( ring.head() == 0 );
+        CHECK( ring.tail() == half );
+
+        // A block of one byte at the buffer's last byte.
+        CHECK( ring.alloc( size - half - 1 ) == half );
+        CHECK( ring.alloc( 1 ) == size - 1 );
+        CHECK( ring.tail() == size );
+        ring.release( 0 );
+        ring.release( half - 10 );
+        ring.release( half );
+        CHECK( ring.head() == size - 1 );
+        CHECK( ring.used() == 1 );
+
+        // The first aligned address behind the buffer's end is one past the largest offset.
+        CHECK( ring.alloc( 8, 8 ) == 0 );
+        CHECK( ring.wrapped() == 8 );
+        CHECK( ring.used() == 9 );
+        ring.release( size - 1 );
+        CHECK( ring.head() == 0 );
+        CHECK( ring.tail() == 8 );
+        ring.release( 0 );
+        CHECK( ring.used() == 0 );
+}
+
+// Requests that no ring takes, whatever it holds: of no byte, of more than the buffer, and of
+// sizes that come out small when an offset is added to them or when they are cut to the index
+// type.
+template < typename Ring >
+static void fifo_refuses_what_cannot_fit( Ring& ring )
+{
+        constexpr std::size_t max = std::numeric_limits< std::size_t >::max();
+        using index_type          = typename Ring::mem_type::index_type;
+        for ( std::size_t const align : { 1U, 8U, 64U } ) {
+                CAPTURE( align );
+                CHECK( ring.alloc( 0, align ) == ring.refused );
+                CHECK( ring.alloc( Ring::size + 1, align ) == ring.refused );
+                CHECK( ring.alloc( max, align ) == ring.refused );
+                CHECK( ring.alloc( max - 7, align ) == ring.refused );
+                CHECK( ring.alloc( max - Ring::size + 1, align ) == ring.refused );
+                CHECK( ring.alloc( ( std::size_t{ 1 } << 31 ) + 16, align ) == ring.refused );
+                // Zero and eight bytes once the offset of the newest block's end is added.
+                for ( std::size_t const end : { ring.tail(), ring.wrapped() } ) {
+                        if ( end <= 8 )
+                                continue;
+                        CHECK( ring.alloc( max - end + 1, align ) == ring.refused );
+                        CHECK( ring.alloc( max - end + 9, align ) == ring.refused );
+                }
+                // One byte once cut to the index type.
+                if constexpr ( sizeof( index_type ) < sizeof( std::size_t ) )
+                        CHECK(
+                            ring.alloc(
+                                ( std::size_t{ 1 } << ( 8 * sizeof( index_type ) ) ) + 1, align ) ==
+                            ring.refused );
+        }
+}
+
+TEST_CASE_TEMPLATE(
+    "fifo_buffer_memory - a request of no byte or of more than the buffer is refused",
+    Index,
+    uint8_t,
+    uint16_t,
+    uint32_t,
+    std::size_t )
+{
+        checked_fifo< Index, 64 > ring;
+
+        fifo_refuses_what_cannot_fit( ring );
+        CHECK( ring.alloc( 20 ) == 0 );
+        CHECK( ring.alloc( 20 ) == 20 );
+        fifo_refuses_what_cannot_fit( ring );
+        CHECK( ring.alloc( 20 ) == 40 );
+        ring.release( 0 );
+        fifo_refuses_what_cannot_fit( ring );
+        // Blocks at the buffer's start.
+        CHECK( ring.alloc( 8 ) == 0 );
+        fifo_refuses_what_cannot_fit( ring );
+        // A full ring.
+        CHECK( ring.alloc( 12 ) == 8 );
+        CHECK( ring.used() == 64 );
+        fifo_refuses_what_cannot_fit( ring );
+
+        for ( std::size_t const at : { 20U, 40U, 0U, 8U } )
+                ring.release( at );
+        fifo_refuses_what_cannot_fit( ring );
+        CHECK( ring.alloc( 64 ) == 0 );
+        fifo_refuses_what_cannot_fit( ring );
+        ring.release( 0 );
+        CHECK( ring.used() == 0 );
+}
+
+TEST_CASE( "fifo_buffer_memory - _is_oldest() accepts the oldest block of one alignment only" )
+{
+        checked_fifo< uint8_t, 64 >    ring;
+        std::array< std::size_t, 4 >   at{};
+        fifo_buffer_memory< uint8_t >& mem = ring.mem;
+
+        // Nothing passes in an empty ring.
+        CHECK( !mem._is_oldest( ring.storage.data(), 8, 4 ) );
+
+        for ( std::size_t& a : at )
+                a = ring.alloc( 12, 4 );
+        ring.release( at[0] );
+
+        // Each live block with its own size and alignment: checked_fifo expects the oldest one
+        // to pass and no other, after every call.
+        uint8_t* const oldest = ring.storage.data() + at[1];
+        CHECK( mem._is_oldest( oldest, 12, 4 ) );
+        // A size that ends behind the newest block, or no size.
+        CHECK( mem._is_oldest( oldest, 36, 4 ) );
+        CHECK( !mem._is_oldest( oldest, 37, 4 ) );
+        CHECK( !mem._is_oldest( oldest, 0, 4 ) );
+        // An address in the block or in front of it.
+        CHECK( !mem._is_oldest( oldest + 4, 8, 4 ) );
+        CHECK( !mem._is_oldest( oldest - 4, 12, 4 ) );
+        // An alignment that would have put the block elsewhere.
+        CHECK( !mem._is_oldest( oldest, 12, 8 ) );
+        // The freed block, a second time.
+        CHECK( !mem._is_oldest( ring.storage.data() + at[0], 12, 4 ) );
+
+        // Once a block lies at the buffer's start, a size counts up to the last block in front
+        // of the buffer's end.
+        CHECK( ring.alloc( 8, 4 ) == 48 );
+        CHECK( ring.alloc( 12, 4 ) == 0 );
+        CHECK( mem._is_oldest( oldest, 44, 4 ) );
+        CHECK( !mem._is_oldest( oldest, 45, 4 ) );
+        CHECK( !mem._is_oldest( ring.storage.data(), 12, 4 ) );
+
+        for ( std::size_t const a : { at[1], at[2], at[3], std::size_t{ 48 } } )
+                ring.release( a );
+        CHECK( mem._is_oldest( ring.storage.data(), 12, 4 ) );
+        ring.release( 0 );
+        CHECK( !mem._is_oldest( ring.storage.data(), 12, 4 ) );
+}
+
+TEST_CASE( "fifo_buffer_memory - _is_oldest() accepts a block whose padding holds every older one" )
+{
+        checked_fifo< uint8_t, 64 >    ring;
+        fifo_buffer_memory< uint8_t >& mem = ring.mem;
+
+        CHECK( ring.alloc( 1, 1 ) == 0 );
+        CHECK( ring.alloc( 2, 1 ) == 1 );
+        CHECK( ring.alloc( 3, 1 ) == 3 );
+        CHECK( ring.alloc( 8, 8 ) == 8 );
+        CHECK( ring.alloc( 8, 8 ) == 16 );
+        // The first address behind offset zero that eight divides is offset zero.
+        CHECK( !mem._is_oldest( ring.storage.data() + 8, 8, 8 ) );
+
+        // The blocks at 1 and 3 lie in the seven bytes between the freed block and the block
+        // at 8, which is where a block aligned to eight would lie if it were the oldest.
+        ring.release( 0 );
+        CHECK( mem._is_oldest( ring.storage.data() + 1, 2, 1 ) );
+        CHECK( mem._is_oldest( ring.storage.data() + 8, 8, 8 ) );
+        CHECK( !mem._is_oldest( ring.storage.data() + 3, 3, 1 ) );
+        CHECK( !mem._is_oldest( ring.storage.data() + 16, 8, 8 ) );
+
+        ring.release( 1 );
+        CHECK( mem._is_oldest( ring.storage.data() + 8, 8, 8 ) );
+        ring.release( 3 );
+        ring.release( 8 );
+        ring.release( 16 );
+        CHECK( ring.used() == 0 );
+}
+
+// A run of random calls on a ring that starts `Skew` bytes behind an aligned address: sizes up
+// to `MaxBlock`, alignments up to `MaxAlign`.
+template <
+    typename IndexType,
+    std::size_t Size,
+    std::size_t Skew,
+    std::size_t MaxBlock,
+    std::size_t MaxAlign,
+    unsigned    Seed,
+    int         Steps >
+struct fifo_random_run
+{
+        using ring_type = checked_fifo< IndexType, Size, Skew >;
+
+        static constexpr std::size_t max_block = MaxBlock;
+        static constexpr std::size_t max_align = MaxAlign;
+        static constexpr unsigned    seed      = Seed;
+        static constexpr int         steps     = Steps;
+};
+
+using fifo_random_u8_tiny   = fifo_random_run< uint8_t, 12, 0, 4, 2, 1, 4000 >;
+using fifo_random_u8_small  = fifo_random_run< uint8_t, 48, 3, 10, 8, 2, 6000 >;
+using fifo_random_u8_max    = fifo_random_run< uint8_t, 255, 0, 40, 64, 3, 8000 >;
+using fifo_random_u8_skewed = fifo_random_run< uint8_t, 255, 61, 40, 64, 4, 8000 >;
+using fifo_random_u16       = fifo_random_run< uint16_t, 512, 5, 40, 16, 42, 10000 >;
+using fifo_random_u16_max   = fifo_random_run< uint16_t, 65535, 0, 4000, 64, 5, 1500 >;
+using fifo_random_u32       = fifo_random_run< uint32_t, 512, 1, 40, 16, 6, 6000 >;
+using fifo_random_u32_large = fifo_random_run< uint32_t, 80000, 9, 4000, 64, 7, 1500 >;
+using fifo_random_size      = fifo_random_run< std::size_t, 300, 2, 30, 8, 8, 6000 >;
+
+TEST_CASE_TEMPLATE(
+    "fifo_buffer_memory - random allocations and frees of the oldest block keep the ring "
+    "consistent",
+    Run,
+    fifo_random_u8_tiny,
+    fifo_random_u8_small,
+    fifo_random_u8_max,
+    fifo_random_u8_skewed,
+    fifo_random_u16,
+    fifo_random_u16_max,
+    fifo_random_u32,
+    fifo_random_u32_large,
+    fifo_random_size )
+{
+        using ring_type = typename Run::ring_type;
+        static_assert( Run::max_align <= ring_type::max_align );
+        // The larger rings do not fit the stack of every platform.
+        auto const       ring_owner = std::make_unique< ring_type >();
+        ring_type&       ring       = *ring_owner;
+        std::minstd_rand rng{ Run::seed };
+
+        // The ring fills until it refuses requests, then drains to none or to a few blocks.
+        bool        growing   = true;
+        std::size_t low_water = 0;
+        int         refusals = 0, wraps = 0, drains = 0, full = 0;
+        for ( int step = 0; step < Run::steps; ++step ) {
+                CAPTURE( step );
+                if ( ring.live.empty() || rng() % 4 < ( growing ? 3U : 1U ) ) {
+                        // Half of the blocks are small ones.
+                        std::size_t const limit =
+                            rng() % 2 == 0 ? Run::max_block : Run::max_block / 8;
+                        std::size_t const size  = 1 + rng() % std::max< std::size_t >( limit, 1 );
+                        std::size_t const align = std::size_t{ 1 }
+                                                  << ( rng() % std::bit_width( Run::max_align ) );
+                        std::size_t const newest =
+                            ring.live.empty() ? 0 : ring.offset_of( ring.live.back() );
+                        std::size_t const at = ring.alloc( size, align );
+                        if ( at == ring.refused ) {
+                                ++refusals;
+                                if ( rng() % 4 == 0 ) {
+                                        growing   = false;
+                                        low_water = rng() % 2 == 0 ? 0 : 1 + rng() % 3;
+                                }
+                        } else if ( at < newest ) {
+                                ++wraps;
+                        }
+                        if ( ring.used() == ring_type::size )
+                                ++full;
+                } else {
+                        ring.release_oldest();
+                        if ( ring.live.empty() )
+                                ++drains;
+                        if ( ring.live.size() <= low_water )
+                                growing = true;
+                }
+        }
+        CHECK( refusals > 0 );
+        CHECK( wraps > 0 );
+        CHECK( drains > 0 );
+        // Only the smallest ring is certain to fill to the last byte.
+        if ( ring_type::size <= 12 )
+                CHECK( full > 0 );
+}
+
+// The offset the search for the oldest live block of a ring began at, and the offset and size
+// of each live block: what decides where every later block goes.
+using fifo_ring_state = std::pair< std::size_t, std::vector< std::array< std::size_t, 2 > > >;
+
+template < typename Ring >
+static fifo_ring_state fifo_state_of( Ring const& ring )
+{
+        fifo_ring_state state{ ring.searched_from.empty() ? 0 : ring.searched_from.front(), {} };
+        for ( auto const& block : ring.live )
+                state.second.push_back( { ring.offset_of( block ), block.size } );
+        return state;
+}
+
+// What explore_fifo() found.
+struct fifo_exploration
+{
+        std::size_t states      = 0;
+        std::size_t allocations = 0;
+        std::size_t refusals    = 0;
+        std::size_t wraps       = 0;
+        std::size_t full        = 0;
+};
+
+// Reaches every state of `Ring` that allocations of `shapes` and frees of the oldest block
+// lead to from the empty ring, and makes every such call in each of them.
+template < typename Ring >
+static fifo_exploration explore_fifo( std::vector< block_shape > const& shapes )
+{
+        fifo_exploration                      found;
+        std::map< fifo_ring_state, bool >     seen;
+        std::deque< std::unique_ptr< Ring > > todo;
+        todo.push_back( std::make_unique< Ring >() );
+        seen[fifo_state_of( *todo.front() )] = true;
+
+        while ( !todo.empty() ) {
+                std::unique_ptr< Ring > const ring = std::move( todo.front() );
+                todo.pop_front();
+                ++found.states;
+                if ( ring->used() == Ring::size )
+                        ++found.full;
+
+                // A free of the oldest block, then each allocation.
+                for ( std::size_t op = 0; op <= shapes.size(); ++op ) {
+                        auto next = std::make_unique< Ring >();
+                        ring->copy_to( *next );
+                        if ( op == 0 ) {
+                                if ( next->live.empty() )
+                                        continue;
+                                next->release_oldest();
+                        } else {
+                                auto const [size, align] = shapes[op - 1];
+                                std::size_t const newest =
+                                    next->live.empty() ? 0 : next->offset_of( next->live.back() );
+                                std::size_t const at = next->alloc( size, align );
+                                if ( at == Ring::refused ) {
+                                        ++found.refusals;
+                                        continue;
+                                }
+                                ++found.allocations;
+                                if ( at < newest )
+                                        ++found.wraps;
+                        }
+                        if ( seen.emplace( fifo_state_of( *next ), true ).second )
+                                todo.push_back( std::move( next ) );
+                }
+        }
+        return found;
+}
+
+using fifo_small_ring          = checked_fifo< uint8_t, 8 >;
+using fifo_small_ring_skewed_1 = checked_fifo< uint8_t, 7, 1 >;
+using fifo_small_ring_skewed_3 = checked_fifo< uint16_t, 9, 3 >;
+
+TEST_CASE_TEMPLATE(
+    "fifo_buffer_memory - every state of a small ring",
+    Ring,
+    fifo_small_ring,
+    fifo_small_ring_skewed_1,
+    fifo_small_ring_skewed_3 )
+{
+        std::vector< block_shape > const shapes{
+            { 1, 1 },
+            { 2, 1 },
+            { 3, 1 },
+            { 5, 1 },
+            { 1, 2 },
+            { 2, 2 },
+            { 1, 4 },
+            { 4, 4 },
+            { 0, 1 },
+            { Ring::size + 1, 1 } };
+        fifo_exploration const found = explore_fifo< Ring >( shapes );
+        CAPTURE( found.states );
+        CAPTURE( found.allocations );
+        CHECK( found.states > 1000 );
+        CHECK( found.refusals > found.states );
+        CHECK( found.wraps > 100 );
+        CHECK( found.full > 10 );
+}
+
+// Queue elements of several sizes and alignments.
+struct fifo_small
+{
+        uint8_t id;
+};
+
+struct fifo_wide
+{
+        uint64_t id;
+};
+
+struct fifo_large
+{
+        uint32_t                  id;
+        std::array< uint8_t, 44 > payload;
+};
+
+struct alignas( 32 ) fifo_aligned
+{
+        uint32_t id;
+};
+
+// What a test saw of a queue element: its id, the size of its type and, of a fifo_large, the
+// sum of its payload.
+struct fifo_seen
+{
+        uint64_t    id;
+        std::size_t type_size;
+        unsigned    payload_sum;
+
+        bool operator==( fifo_seen const& ) const = default;
+};
+
+static fifo_seen fifo_seen_of( auto const& ev )
+{
+        return { ev.id, sizeof( ev ), 0 };
+}
+
+static fifo_seen fifo_seen_of( fifo_large const& ev )
+{
+        return { ev.id, sizeof( ev ), std::accumulate( ev.payload.begin(), ev.payload.end(), 0U ) };
+}
+
+static fifo_large fifo_large_of( uint32_t id )
+{
+        fifo_large ev{ id, {} };
+        for ( std::size_t i = 0; i < ev.payload.size(); ++i )
+                ev.payload[i] = static_cast< uint8_t >( id * 13 + i );
+        return ev;
+}
+
+// Pushes an element of the type `kind` picks. Returns what a consumer is to see of it, or
+// nothing when the queue has no room.
+template < typename Queue >
+static std::optional< fifo_seen > fifo_try_push( Queue& q, unsigned kind, uint32_t id )
+{
+        auto const push = [&]( auto const& ev ) -> std::optional< fifo_seen > {
+                if ( !q.try_push( ev ) )
+                        return std::nullopt;
+                return fifo_seen_of( ev );
+        };
+        switch ( kind % 4 ) {
+        case 0:
+                return push( fifo_small{ static_cast< uint8_t >( id ) } );
+        case 1:
+                return push( fifo_wide{ id } );
+        case 2:
+                return push( fifo_large_of( id ) );
+        default:
+                return push( fifo_aligned{ id } );
+        }
+}
+
+// Pushes elements of type T until the queue refuses one; the number pushed.
+template < typename T, typename Queue >
+static std::size_t fifo_fill( Queue& q )
+{
+        std::size_t count = 0;
+        for ( ;; ) {
+                T ev{};
+                ev.id = static_cast< decltype( T::id ) >( count );
+                if ( !q.try_push( ev ) )
+                        return count;
+                ++count;
+        }
+}
+
+// Takes `count` elements with try_pop() and expects them to be `first`, `first + 1` and so on.
+template < typename Queue >
+static void fifo_expect_ids( Queue& q, uint64_t first, std::size_t count )
+{
+        for ( std::size_t i = 0; i < count; ++i ) {
+                auto v = q.try_pop();
+                REQUIRE( v );
+                uint64_t id = ~uint64_t{ 0 };
+                v.visit( [&]( auto& ev ) {
+                        id = ev.id;
+                } );
+                REQUIRE( id == first + i );
+        }
+}
+
+using fifo_mem_t = fifo_buffer_memory< uint16_t >;
+
+template < typename Mem >
+using fifo_queue_over =
+    async_queue< queue_default_cfg< Mem >, fifo_small, fifo_wide, fifo_large, fifo_aligned >;
+using fifo_queue = fifo_queue_over< fifo_mem_t >;
+
+struct fifo_parking_cfg : queue_default_cfg< fifo_mem_t >
+{
+        static constexpr async_queue_api pop_api  = async_queue_api::parking;
+        static constexpr async_queue_api push_api = async_queue_api::parking;
+};
+using fifo_parking_queue =
+    async_queue< fifo_parking_cfg, fifo_small, fifo_wide, fifo_large, fifo_aligned >;
+using fifo_wide_queue = async_queue< fifo_parking_cfg, fifo_wide >;
+
+TEST_CASE( "fifo_buffer_memory - a queue fills the buffer, drains and fills it again" )
+{
+        alignas( 64 ) std::array< uint8_t, 512 > buffer;
+        fifo_mem_t                               mem{ std::span{ buffer } };
+        fifo_queue                               q{ mem };
+
+        REQUIRE( q.try_push( fifo_wide{ 0 } ) );
+        std::size_t const node = mem.used_bytes();
+        fifo_expect_ids( q, 0, 1 );
+        CHECK( mem.used_bytes() == 0 );
+
+        // As many nodes as the buffer has room for, with nothing between them.
+        std::size_t const count = fifo_fill< fifo_wide >( q );
+        CHECK( count == buffer.size() / node );
+        CHECK( mem.used_bytes() == count * node );
+        fifo_expect_ids( q, 0, count );
+        CHECK( !q.try_pop() );
+        CHECK( mem.used_bytes() == 0 );
+
+        // One node in for each one out, round and round.
+        CHECK( fifo_fill< fifo_wide >( q ) == count );
+        for ( uint64_t i = 0; i < 20 * count; ++i ) {
+                CAPTURE( i );
+                CHECK( !q.try_push( fifo_wide{ 0 } ) );
+                fifo_expect_ids( q, i < count ? i : 1000 + i - count, 1 );
+                REQUIRE( q.try_push( fifo_wide{ 1000 + i } ) );
+        }
+        fifo_expect_ids( q, 1000 + 19 * count, count );
+        CHECK( !q.try_pop() );
+        CHECK( mem.used_bytes() == 0 );
+}
+
+TEST_CASE_TEMPLATE(
+    "fifo_buffer_memory - a queue holds more nodes than over a circular_buffer_memory",
+    Element,
+    fifo_small,
+    fifo_wide,
+    fifo_large,
+    fifo_aligned )
+{
+        alignas( 64 ) std::array< uint8_t, 512 > fifo_buffer;
+        alignas( 64 ) std::array< uint8_t, 512 > circular_buffer;
+        fifo_mem_t                               fifo_mem{ std::span{ fifo_buffer } };
+        circular_buffer_memory< uint16_t >       circular_mem{ std::span{ circular_buffer } };
+        fifo_queue                               fifo_q{ fifo_mem };
+        fifo_queue_over< circular_buffer_memory< uint16_t > > circular_q{ circular_mem };
+
+        std::size_t const in_fifo     = fifo_fill< Element >( fifo_q );
+        std::size_t const in_circular = fifo_fill< Element >( circular_q );
+        CAPTURE( in_fifo );
+        CAPTURE( in_circular );
+        CHECK( in_fifo > in_circular );
+        // Nothing but the nodes, each at an address its alignment allows.
+        std::size_t const node = fifo_mem.used_bytes() / in_fifo;
+        CHECK( in_fifo == fifo_buffer.size() / node );
+}
+
+TEST_CASE( "fifo_buffer_memory - a queue of elements of several sizes and alignments keeps them" )
+{
+        alignas( 64 ) std::array< uint8_t, 1024 > buffer;
+        fifo_mem_t                                mem{ std::span{ buffer } };
+        fifo_queue                                q{ mem };
+        std::deque< fifo_seen >                   queued;
+        std::minstd_rand                          rng{ 3 };
+
+        // The queue fills until it refuses elements, then drains to none or to a few.
+        bool filling = true;
+        int  refused = 0, wrapped = 0, drained = 0;
+        for ( uint32_t step = 0; step < 20000; ++step ) {
+                CAPTURE( step );
+                if ( rng() % 4 < ( filling ? 3U : 1U ) ) {
+                        std::size_t const used = mem.used_bytes();
+                        if ( auto const seen = fifo_try_push( q, rng(), step ) ) {
+                                queued.push_back( *seen );
+                        } else {
+                                ++refused;
+                                CHECK( mem.used_bytes() == used );
+                                if ( rng() % 3 == 0 )
+                                        filling = false;
+                        }
+                        if ( mem._wrapped != 0 )
+                                ++wrapped;
+                        continue;
+                }
+                auto v = q.try_pop();
+                REQUIRE( static_cast< bool >( v ) == !queued.empty() );
+                if ( !v ) {
+                        ++drained;
+                        filling = true;
+                        continue;
+                }
+                fifo_seen got{};
+                v.visit( [&]( auto& ev ) {
+                        got = fifo_seen_of( ev );
+                } );
+                REQUIRE( got == queued.front() );
+                queued.pop_front();
+                if ( queued.size() < rng() % 4 )
+                        filling = true;
+        }
+        while ( auto v = q.try_pop() ) {
+                fifo_seen got{};
+                v.visit( [&]( auto& ev ) {
+                        got = fifo_seen_of( ev );
+                } );
+                REQUIRE( !queued.empty() );
+                REQUIRE( got == queued.front() );
+                queued.pop_front();
+        }
+        CHECK( queued.empty() );
+        CHECK( mem.used_bytes() == 0 );
+        CHECK( refused > 0 );
+        CHECK( wrapped > 0 );
+        CHECK( drained > 0 );
+}
+
+struct fifo_pop_recv
+{
+        using receiver_concept = receiver_t;
+
+        std::vector< fifo_seen >* log;
+
+        template < typename Event >
+        void set_value( Event& ev ) noexcept
+        {
+                log->push_back( fifo_seen_of( ev ) );
+        }
+};
+
+TEST_CASE( "fifo_buffer_memory - pop() gives each node back once its receiver returns" )
+{
+        alignas( 64 ) std::array< uint8_t, 512 > buffer;
+        fifo_mem_t                               mem{ std::span{ buffer } };
+        fifo_parking_queue                       q{ mem };
+        std::vector< fifo_seen >                 log, pushed;
+
+        // A parked consumer takes the element inside the push.
+        {
+                auto op = q.pop().connect( fifo_pop_recv{ &log } );
+                op.start();
+                CHECK( log.empty() );
+                auto const seen = fifo_try_push( q, 2, 7 );
+                REQUIRE( seen );
+                pushed.push_back( *seen );
+                CHECK( log == pushed );
+                CHECK( mem.used_bytes() == 0 );
+        }
+
+        // Queued elements go one for each pop(), oldest first, while more are queued.
+        std::minstd_rand rng{ 9 };
+        uint32_t         id      = 100;
+        int              refused = 0, wrapped = 0;
+        for ( int round = 0; round < 600; ++round ) {
+                CAPTURE( round );
+                for ( auto burst = 1 + rng() % 12; burst > 0; --burst ) {
+                        if ( auto const seen = fifo_try_push( q, rng(), id ) ) {
+                                pushed.push_back( *seen );
+                                ++id;
+                        } else {
+                                ++refused;
+                        }
+                        if ( mem._wrapped != 0 )
+                                ++wrapped;
+                }
+                for ( auto pops = rng() % 12; pops > 0 && log.size() < pushed.size(); --pops ) {
+                        auto op = q.pop().connect( fifo_pop_recv{ &log } );
+                        op.start();
+                }
+                REQUIRE( log.size() <= pushed.size() );
+                REQUIRE( std::equal( log.begin(), log.end(), pushed.begin() ) );
+        }
+        while ( log.size() < pushed.size() ) {
+                auto op = q.pop().connect( fifo_pop_recv{ &log } );
+                op.start();
+        }
+        CHECK( log == pushed );
+        CHECK( mem.used_bytes() == 0 );
+        CHECK( refused > 0 );
+        CHECK( wrapped > 0 );
+}
+
+static task< void >
+fifo_consume( task_ctx&, fifo_wide_queue& q, std::vector< uint64_t >& got, std::size_t count )
+{
+        while ( got.size() < count ) {
+                fifo_wide const ev = co_await q.pop_value();
+                got.push_back( ev.id );
+        }
+}
+
+TEST_CASE( "fifo_buffer_memory - a task that awaits pop_value() drains a queue over it" )
+{
+        constexpr std::size_t                    count = 2000;
+        alignas( 64 ) std::array< uint8_t, 256 > buffer;
+        fifo_mem_t                               mem{ std::span{ buffer } };
+        nd_mem                                   frames;
+        task_ctx                                 ctx{ frames };
+        fifo_wide_queue                          q{ mem };
+        std::vector< uint64_t >                  got;
+
+        auto op = fifo_consume( ctx, q, got, count ).connect( _dummy_receiver{} );
+        op.start();
+
+        std::minstd_rand rng{ 13 };
+        uint64_t         next    = 0;
+        int              refused = 0, wrapped = 0;
+        for ( int round = 0; round < 100000 && got.size() < count; ++round ) {
+                for ( auto burst = rng() % 8; burst > 0 && next < count; --burst ) {
+                        if ( q.try_push( fifo_wide{ next } ) )
+                                ++next;
+                        else
+                                ++refused;
+                        if ( mem._wrapped != 0 )
+                                ++wrapped;
+                }
+                ctx.core.run_n( rng() % 6 );
+        }
+
+        std::vector< uint64_t > expected( count );
+        std::iota( expected.begin(), expected.end(), uint64_t{ 0 } );
+        CHECK( got == expected );
+        CHECK( mem.used_bytes() == 0 );
+        CHECK( refused > 0 );
+        CHECK( wrapped > 0 );
+}
+
+struct fifo_done_recv
+{
+        using receiver_concept = receiver_t;
+
+        bool* done;
+
+        void set_value() noexcept
+        {
+                *done = true;
+        }
+};
+
+TEST_CASE( "fifo_buffer_memory - a push() parked for memory completes once the oldest node goes" )
+{
+        alignas( 64 ) std::array< uint8_t, 256 > buffer;
+        fifo_mem_t                               mem{ std::span{ buffer } };
+        fifo_parking_queue                       q{ mem };
+
+        uint32_t count = 0;
+        while ( q.try_push( fifo_large_of( count ) ) )
+                ++count;
+        REQUIRE( count >= 2 );
+        std::size_t const full = mem.used_bytes();
+
+        bool done = false;
+        auto op   = q.push( fifo_large_of( count ) ).connect( fifo_done_recv{ &done } );
+        op.start();
+        CHECK( !done );
+        CHECK( mem.used_bytes() == full );
+
+        auto const pop = [&] {
+                fifo_seen got{};
+                auto      v = q.try_pop();
+                REQUIRE( v );
+                v.visit( [&]( auto& ev ) {
+                        got = fifo_seen_of( ev );
+                } );
+                return got;
+        };
+
+        // The oldest node goes, and the parked element takes its place at the buffer's start.
+        CHECK( pop() == fifo_seen_of( fifo_large_of( 0 ) ) );
+        CHECK( done );
+        CHECK( mem._wrapped != 0 );
+        CHECK( !q.try_push( fifo_large_of( 99 ) ) );
+
+        // Everything comes out in the order it went in, the parked element last.
+        for ( uint32_t i = 1; i <= count; ++i )
+                CHECK( pop() == fifo_seen_of( fifo_large_of( i ) ) );
+        CHECK( !q.try_pop() );
+        CHECK( mem.used_bytes() == 0 );
+}
+
+struct fifo_pump_cfg : pump_default_cfg< task_ctx, task< void > >
+{
+        static constexpr bool is_stoppable = true;
+};
+
+// The handlers of the pumps and their handle() overloads, in a namespace of their own because
+// ecor::handle names the customization point object.
+namespace
+{
+
+        // Keeps each event for up to two turns of the task core, as its id says, then logs it.
+        struct fifo_handler
+        {
+                std::vector< fifo_seen >* log;
+                // Events that were not the same after the handler had kept them.
+                int changed = 0;
+        };
+
+        template < typename Event >
+        task< void > handle( task_ctx&, fifo_handler& h, Event& ev )
+        {
+                fifo_seen const seen = fifo_seen_of( ev );
+                for ( uint64_t i = seen.id % 3; i > 0; --i )
+                        co_await suspend;
+                if ( seen != fifo_seen_of( ev ) )
+                        ++h.changed;
+                h.log->push_back( seen );
+        }
+
+        // Keeps an event for as many turns of the task core as its id says, then logs the id.
+        struct fifo_log_handler
+        {
+                std::vector< uint64_t >* log;
+        };
+
+        task< void > handle( task_ctx&, fifo_log_handler& h, fifo_wide& ev )
+        {
+                for ( uint64_t i = ev.id; i > 0; --i )
+                        co_await suspend;
+                h.log->push_back( ev.id );
+        }
+
+}  // namespace
+
+TEST_CASE( "fifo_buffer_memory - one event_pump drains a queue while its handler keeps each node" )
+{
+        constexpr uint32_t                       count = 3000;
+        alignas( 64 ) std::array< uint8_t, 512 > buffer;
+        fifo_mem_t                               mem{ std::span{ buffer } };
+        nd_mem                                   frames;
+        task_ctx                                 ctx{ frames };
+        fifo_queue                               q{ mem };
+        std::vector< fifo_seen >                 log, pushed;
+        fifo_handler                             h{ &log };
+
+        event_pump< fifo_pump_cfg, fifo_queue, fifo_handler& > p{ ctx, q, h };
+        p.start();
+
+        std::minstd_rand rng{ 5 };
+        uint32_t         id      = 0;
+        int              refused = 0, wrapped = 0;
+        for ( int round = 0; round < 100000 && id < count; ++round ) {
+                // A burst of pushes, some while a handler holds its node, then a few turns.
+                for ( auto burst = rng() % 6; burst > 0; --burst ) {
+                        if ( auto const seen = fifo_try_push( q, rng(), id ) ) {
+                                pushed.push_back( *seen );
+                                ++id;
+                        } else {
+                                ++refused;
+                        }
+                        if ( mem._wrapped != 0 )
+                                ++wrapped;
+                }
+                ctx.core.run_n( rng() % 4 );
+        }
+        REQUIRE( id == count );
+        for ( int i = 0; i < 100000 && log.size() < pushed.size(); ++i )
+                ctx.core.run_once();
+        // The pump gives the last node back once the handler's completion has reached it.
+        ctx.core.run_n( 8 );
+
+        CHECK( log == pushed );
+        CHECK( h.changed == 0 );
+        CHECK( mem.used_bytes() == 0 );
+        CHECK( refused > 0 );
+        CHECK( wrapped > 0 );
+
+        auto stop_op = p.stop().connect( _dummy_receiver{} );
+        stop_op.start();
+        ctx.core.run_n( 16 );
+        CHECK( frames.live == 0 );
+}
+
+// Memory resource that counts the blocks freed while an older block is still allocated.
+struct fifo_order_log
+{
+        // In allocation order.
+        std::deque< void* > allocated;
+        int                 freed        = 0;
+        int                 out_of_order = 0;
+
+        void* allocate( std::size_t bytes, std::size_t align )
+        {
+                void* p = ::operator new( bytes, std::align_val_t( align ) );
+                allocated.push_back( p );
+                return p;
+        }
+
+        void deallocate( void* p, std::size_t /*bytes*/, std::size_t align )
+        {
+                ++freed;
+                if ( allocated.front() != p )
+                        ++out_of_order;
+                std::erase( allocated, p );
+                ::operator delete( p, std::align_val_t( align ) );
+        }
+};
+
+struct fifo_log_cfg : queue_default_cfg< fifo_order_log >
+{
+        static constexpr async_queue_api pop_api = async_queue_api::parking;
+};
+using fifo_log_queue = async_queue< fifo_log_cfg, fifo_wide >;
+
+using fifo_log_pump = event_pump< fifo_pump_cfg, fifo_log_queue, fifo_log_handler& >;
+
+// A receiver of pop() that takes the next element as well while it holds the one it was given.
+struct fifo_greedy_recv
+{
+        using receiver_concept = receiver_t;
+
+        fifo_log_queue* q;
+
+        void set_value( fifo_wide& ) noexcept
+        {
+                std::ignore = q->try_pop();
+        }
+};
+
+TEST_CASE( "fifo_buffer_memory - which queue setups free their nodes oldest first" )
+{
+        fifo_order_log          mem;
+        nd_mem                  frames;
+        task_ctx                ctx{ frames };
+        fifo_log_queue          q{ mem };
+        std::vector< uint64_t > log;
+        fifo_log_handler        h{ &log };
+
+        auto const stop_pump = [&]( fifo_log_pump& p ) {
+                auto stop_op = p.stop().connect( _dummy_receiver{} );
+                stop_op.start();
+                ctx.core.run_n( 16 );
+        };
+
+        SUBCASE( "try_pop() does" )
+        {
+                for ( uint64_t id = 0; id < 4; ++id )
+                        REQUIRE( q.try_push( fifo_wide{ id } ) );
+                fifo_expect_ids( q, 0, 2 );
+                REQUIRE( q.try_push( fifo_wide{ 4 } ) );
+                fifo_expect_ids( q, 2, 3 );
+                CHECK( mem.freed == 5 );
+                CHECK( mem.out_of_order == 0 );
+        }
+
+        SUBCASE( "pop() does, parked or not" )
+        {
+                std::vector< fifo_seen > seen;
+                auto                     parked = q.pop().connect( fifo_pop_recv{ &seen } );
+                parked.start();
+                for ( uint64_t id = 0; id < 4; ++id )
+                        REQUIRE( q.try_push( fifo_wide{ id } ) );
+                for ( int i = 0; i < 3; ++i ) {
+                        auto op = q.pop().connect( fifo_pop_recv{ &seen } );
+                        op.start();
+                }
+                CHECK( seen.size() == 4 );
+                CHECK( mem.freed == 4 );
+                CHECK( mem.out_of_order == 0 );
+        }
+
+        SUBCASE( "one event_pump does, however long its handler keeps a node" )
+        {
+                fifo_log_pump p{ ctx, q, h };
+                p.start();
+                for ( uint64_t const id : { 2U, 0U, 1U, 3U, 0U } )
+                        REQUIRE( q.try_push( fifo_wide{ id } ) );
+                ctx.core.run_n( 64 );
+                CHECK( log == std::vector< uint64_t >{ 2, 0, 1, 3, 0 } );
+                CHECK( mem.freed == 5 );
+                CHECK( mem.out_of_order == 0 );
+                stop_pump( p );
+        }
+
+        SUBCASE( "two event_pumps do not: the node of the faster handler goes first" )
+        {
+                fifo_log_pump a{ ctx, q, h };
+                fifo_log_pump b{ ctx, q, h };
+                a.start();
+                b.start();
+                REQUIRE( q.try_push( fifo_wide{ 3 } ) );
+                REQUIRE( q.try_push( fifo_wide{ 0 } ) );
+                ctx.core.run_n( 64 );
+                CHECK( log == std::vector< uint64_t >{ 0, 3 } );
+                CHECK( mem.freed == 2 );
+                CHECK( mem.out_of_order == 1 );
+                stop_pump( a );
+                stop_pump( b );
+        }
+
+        SUBCASE( "an event_pump beside try_pop() does not" )
+        {
+                fifo_log_pump p{ ctx, q, h };
+                p.start();
+                ctx.core.run_n( 4 );
+                // The pump, parked on the queue, takes the first node and holds it while the
+                // second one is taken.
+                REQUIRE( q.try_push( fifo_wide{ 3 } ) );
+                REQUIRE( q.try_push( fifo_wide{ 0 } ) );
+                fifo_expect_ids( q, 0, 1 );
+                CHECK( mem.freed == 1 );
+                CHECK( mem.out_of_order == 1 );
+                ctx.core.run_n( 64 );
+                CHECK( mem.freed == 2 );
+                stop_pump( p );
+        }
+
+        SUBCASE( "a pop() receiver that takes another element inside set_value() does not" )
+        {
+                REQUIRE( q.try_push( fifo_wide{ 0 } ) );
+                REQUIRE( q.try_push( fifo_wide{ 1 } ) );
+                auto op = q.pop().connect( fifo_greedy_recv{ &q } );
+                op.start();
+                CHECK( mem.freed == 2 );
+                CHECK( mem.out_of_order == 1 );
+        }
+
+        SUBCASE( "two queues over one resource do not" )
+        {
+                fifo_log_queue other{ mem };
+                REQUIRE( q.try_push( fifo_wide{ 0 } ) );
+                REQUIRE( other.try_push( fifo_wide{ 1 } ) );
+                fifo_expect_ids( other, 1, 1 );
+                CHECK( mem.out_of_order == 1 );
+                fifo_expect_ids( q, 0, 1 );
+                CHECK( mem.freed == 2 );
+        }
+        CHECK( mem.allocated.empty() );
+        CHECK( frames.live == 0 );
 }
 
 static ecor::task< std::vector< int > > pass_data_f( task_ctx& )
