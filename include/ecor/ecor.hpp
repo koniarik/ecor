@@ -237,6 +237,42 @@ struct _all_distinct< T, Ts... >
             !_contains_type< T, Ts... >::value && _all_distinct< Ts... >::value;
 };
 
+template < typename... Ts >
+struct _type_list
+{
+};
+
+template < template < class... > class L, typename Done, typename... Ts >
+struct _unique_into_impl;
+
+template < template < class... > class L, typename... Done >
+struct _unique_into_impl< L, _type_list< Done... > >
+{
+        using type = L< Done... >;
+};
+
+template < template < class... > class L, typename... Done, typename T, typename... Ts >
+        requires( _contains_type< T, Done... >::value )
+struct _unique_into_impl< L, _type_list< Done... >, T, Ts... >
+  : _unique_into_impl< L, _type_list< Done... >, Ts... >
+{
+};
+
+template < template < class... > class L, typename... Done, typename T, typename... Ts >
+        requires( !_contains_type< T, Done... >::value )
+struct _unique_into_impl< L, _type_list< Done... >, T, Ts... >
+  : _unique_into_impl< L, _type_list< Done..., T >, Ts... >
+{
+};
+
+/// `L< Ts... >` with every type after its first occurrence left out.
+template < template < class... > class L, typename... Ts >
+using _unique_into_t = typename _unique_into_impl< L, _type_list<>, Ts... >::type;
+
+/// The tuple `std::tuple_cat` makes of tuples of the types `Tuples`.
+template < typename... Tuples >
+using _tuple_cat_t = decltype( std::tuple_cat( std::declval< Tuples >()... ) );
+
 /// The smallest unsigned integer type that holds `Max`.
 template < std::uint64_t Max >
 using _uint_for_t = std::conditional_t<
@@ -259,6 +295,20 @@ struct _absent
         constexpr explicit _absent( auto&&... /*args*/ ) noexcept
         {
         }
+};
+
+/// Holds the `T` that a call returns, built in place: `T` may be immovable, and whatever its
+/// constructors accept, none of them is given the callable.
+template < typename T >
+struct _call_result
+{
+        template < typename F >
+        explicit _call_result( F&& f )
+          : value( f() )
+        {
+        }
+
+        T value;
 };
 
 /// Typed view over a list of `Link` nodes that holds only `T`s, restoring `T` at the API
@@ -411,6 +461,26 @@ struct _is_signature< set_stopped_t() > : std::true_type
 template < typename T >
 concept signature = _is_signature< T >::value;
 
+/// True for a `set_value_t` signature.
+template < typename Sig >
+inline constexpr bool _is_value_sig = false;
+
+template < typename... A >
+inline constexpr bool _is_value_sig< set_value_t( A... ) > = true;
+
+/// `completion_signatures< set_value_t( A... ) >` for `std::tuple< A... >`.
+template < typename Tuple >
+struct _set_value_of_tuple;
+
+template < typename... A >
+struct _set_value_of_tuple< std::tuple< A... > >
+{
+        using type = completion_signatures< set_value_t( A... ) >;
+};
+
+template < typename Tuple >
+using _set_value_of_tuple_t = typename _set_value_of_tuple< Tuple >::type;
+
 // XXX: figure out a better name for this concept
 template < typename T >
 concept _op_signature = signature< T > || std::same_as< T, get_stopped_t() >;
@@ -506,10 +576,13 @@ struct _value_setter< void >
         using type = set_value_t();
 };
 
-/// Helper to get the set_value signature for a given type T. If T is void, the signature is
-/// set_value_t(), otherwise it is set_value_t( T ).
+/// The value completion signature of something that completes with a `T`: `set_value_t( T )`, or
+/// `set_value_t()` when `T` is `void`.
+///
+/// Usage: `using completion_signatures = ecor::completion_signatures<
+/// ecor::set_value_signature< T >, ecor::set_stopped_t() >;`
 template < typename T >
-using _value_setter_t = typename _value_setter< T >::type;
+using set_value_signature = typename _value_setter< T >::type;
 
 template < typename S >
 struct _multivalue_value_signature : std::false_type
@@ -2616,7 +2689,7 @@ private:
 ///
 /// `f` is called as `f(entry)` where `entry` is an `ll_entry<T,S...>&`.
 /// Returns the number of live entries dispatched.
-template < typename T, signature... S, typename F >
+template < typename T, _op_signature... S, typename F >
 std::size_t broadcast( ll_source< T, S... >& src, F&& f )
 {
         auto        snapshot = src.take_all();
@@ -2792,6 +2865,18 @@ struct _just_error
                 return _op{ std::move( err ), std::move( receiver ) };
         }
 
+        /// Copies the error, so the sender can be connected again.
+        template < receiver R >
+                requires( std::is_copy_constructible_v< T > )
+        auto connect( R receiver ) const& noexcept(
+            std::is_nothrow_copy_constructible_v< T > && std::is_nothrow_move_constructible_v< R > )
+        {
+                static_assert(
+                    receiver_for< R, _just_error< T > >,
+                    "Receiver does not satisfy the requirements for the sender's completion signatures" );
+                return _op{ err, std::move( receiver ) };
+        }
+
         using completion_signatures = ecor::completion_signatures< set_error_t( T ) >;
 };
 
@@ -2841,6 +2926,19 @@ struct _just_value
                 return _op< R >{ std::move( _vals ), std::move( receiver ) };
         }
 
+        /// Copies the values, so the sender can be connected again.
+        template < receiver R >
+                requires( std::is_copy_constructible_v< Ts > && ... )
+        auto connect( R receiver ) const& noexcept(
+            std::is_nothrow_move_constructible_v< R > &&
+            ( std::is_nothrow_copy_constructible_v< Ts > && ... ) )
+        {
+                static_assert(
+                    receiver_for< R, _just_value >,
+                    "Receiver does not satisfy the requirements for just()'s completion signatures" );
+                return _op< R >{ _vals, std::move( receiver ) };
+        }
+
         using completion_signatures = ecor::completion_signatures< set_value_t( Ts... ) >;
 };
 
@@ -2854,33 +2952,83 @@ just( Ts&&... ts ) noexcept( ( std::is_nothrow_constructible_v< std::decay_t< Ts
         return { std::tuple< std::decay_t< Ts >... >{ (Ts&&) ts... } };
 }
 
+struct _just_stopped
+{
+        using sender_concept        = sender_t;
+        using completion_signatures = ecor::completion_signatures< set_stopped_t() >;
+
+        template < receiver R >
+        struct _op
+        {
+                using operation_state_concept = operation_state_t;
+
+                R _receiver;
+
+                void start() noexcept
+                {
+                        _receiver.set_stopped();
+                }
+        };
+
+        template < receiver R >
+        auto connect( R receiver ) const noexcept( std::is_nothrow_move_constructible_v< R > )
+        {
+                static_assert(
+                    receiver_for< R, _just_stopped >,
+                    "Receiver does not satisfy the requirements for just_stopped's completion signatures" );
+                return _op< R >{ std::move( receiver ) };
+        }
+};
+
+/// CPO returning a sender that completes with `set_stopped()` as soon as it is started, whatever
+/// the receiver's stop token says, as P2300's `just_stopped`. Awaited in a task, it ends the task
+/// stopped. It does not wait for a stop request; `wait_until_stopped` does, and completes with a
+/// value.
+///
+/// Usage: `co_await ecor::just_stopped();`
+struct _just_stopped_t
+{
+        [[nodiscard]] _just_stopped operator()() const noexcept
+        {
+                return {};
+        }
+};
+
+inline constexpr _just_stopped_t just_stopped{};
+
 // ------------------------------------------------------------------------------
 
-/// An optional for a member whose owner knows when it holds a value: `emplace()` requires it to
-/// be empty, so only `reset()` and the destructor test for one. Neither copies nor moves; it lives
-/// where its owner put it.
+/// Storage for one `T` whose owner knows when it is full, such as a task's result. An owner that
+/// has to ask needs a `std::optional`.
+///
+/// Holds in every build:
+/// - The value stays at one address from `emplace()` to `reset()`: this type cannot be copied or
+///   moved.
+/// - `reset()` and the destructor destroy the value they find, and do nothing when empty.
+/// - It is already empty when the value's destructor runs, so a `reset()` from there does nothing.
+/// - It is trivially destructible when `T` is.
+///
+/// Does not hold, where `std::optional` differs:
+/// - `emplace()` does not destroy a value already there: without a `reset()` first, the old value's
+///   destructor never runs.
+/// - It cannot be asked whether it is full: the owner has to know.
 template < typename T >
-struct _bare_optional
+struct _manual_slot
 {
-        _bare_optional() noexcept
+        _manual_slot() noexcept
         {
         }
 
-        _bare_optional( _bare_optional const& )            = delete;
-        _bare_optional& operator=( _bare_optional const& ) = delete;
+        _manual_slot( _manual_slot const& )            = delete;
+        _manual_slot& operator=( _manual_slot const& ) = delete;
 
-        ~_bare_optional()
+        ~_manual_slot()
                 requires( std::is_trivially_destructible_v< T > )
         = default;
 
-        ~_bare_optional()
+        ~_manual_slot()
         {
                 reset();
-        }
-
-        explicit operator bool() const noexcept
-        {
-                return _set;
         }
 
         /// Precondition: holds a value.
@@ -2899,21 +3047,11 @@ struct _bare_optional
 
         /// Precondition: empty.
         template < typename... Args >
+                requires( std::is_constructible_v< T, Args... > )
         T& emplace( Args&&... args ) noexcept( std::is_nothrow_constructible_v< T, Args... > )
         {
                 ECOR_ASSERT( !_set );
                 T* p = ::new ( static_cast< void* >( &_u._v ) ) T( (Args&&) args... );
-                _set = true;
-                return *p;
-        }
-
-        /// `emplace()` from `f()`, a prvalue `T` that initialises the storage directly, for a `T`
-        /// that cannot be moved. Precondition: empty.
-        template < typename F >
-        T& emplace_from( F&& f ) noexcept( std::is_nothrow_invocable_v< F& > )
-        {
-                ECOR_ASSERT( !_set );
-                T* p = ::new ( static_cast< void* >( &_u._v ) ) T( f() );
                 _set = true;
                 return *p;
         }
@@ -2952,6 +3090,91 @@ private:
                 T _v;
         } _u;
         bool _set = false;
+};
+
+template < typename T >
+        requires(
+            std::is_trivially_default_constructible_v< T > &&
+            std::is_trivially_destructible_v< T > && std::is_trivially_move_assignable_v< T > )
+struct _manual_slot< T >
+{
+        _manual_slot() noexcept
+        {
+        }
+
+        _manual_slot( _manual_slot const& )            = delete;
+        _manual_slot& operator=( _manual_slot const& ) = delete;
+
+        /// Precondition: holds a value.
+        T& operator*() noexcept
+        {
+                return _v;
+        }
+
+        /// Precondition: holds a value.
+        T* operator->() noexcept
+        {
+                return &_v;
+        }
+
+        template < typename... Args >
+                requires( std::is_constructible_v< T, Args... > )
+        T& emplace( Args&&... args ) noexcept( std::is_nothrow_constructible_v< T, Args... > )
+        {
+                return _v = T( (Args&&) args... );
+        }
+
+        void reset() noexcept
+        {
+        }
+
+private:
+        T _v;
+};
+
+/// Holds a reference as a pointer to the object it refers to.
+template < typename T >
+        requires( std::is_reference_v< T > )
+struct _manual_slot< T >
+{
+        _manual_slot() noexcept
+        {
+        }
+
+        _manual_slot( _manual_slot const& )            = delete;
+        _manual_slot& operator=( _manual_slot const& ) = delete;
+
+        /// Precondition: holds a reference.
+        std::remove_reference_t< T >& operator*() noexcept
+        {
+                return *_p;
+        }
+
+        /// Precondition: holds a reference.
+        std::remove_reference_t< T >* operator->() noexcept
+        {
+                return _p;
+        }
+
+        /// Takes only what the reference binds to without a temporary, which would be gone when
+        /// this returns.
+        template < typename U >
+                requires(
+                    std::is_constructible_v< T, U > && std::is_convertible_v<
+                                                           std::remove_reference_t< U >*,
+                                                           std::remove_reference_t< T >* > )
+        std::remove_reference_t< T >& emplace( U&& u ) noexcept
+        {
+                _p = std::addressof( u );
+                return *_p;
+        }
+
+        void reset() noexcept
+        {
+        }
+
+private:
+        std::remove_reference_t< T >* _p;
 };
 
 /// Base class for any item that can be placed in the `task_core` ready queue and resumed.
@@ -3158,7 +3381,7 @@ concept task_context = requires( T t ) {
 ///
 /// Lifecycle of a single task call, in roughly the order the hooks fire:
 ///   on_alloc → on_promise_construct → on_op_start → on_resume → (await cycles) →
-///   on_return → (on_set_value | on_set_error | on_set_stopped) → on_final_suspend →
+///   on_return → on_final_suspend → (on_set_value | on_set_error | on_set_stopped) →
 ///   on_dealloc.
 ///
 /// Every hook receives the owning `promise` (or `op` / `awaiter`) by reference so a trace
@@ -3204,8 +3427,9 @@ struct task_default_trace
         }
 
         /// Called when the task's own completion is being delivered to its continuation
-        /// (the receiver that connected this task) with `set_value`. Fires after `on_return`
-        /// and just before the receiver's `set_value` is invoked. The pack holds the value(s).
+        /// (the receiver that connected this task) with `set_value`. Fires after
+        /// `on_final_suspend` and just before the receiver's `set_value` is invoked. The pack holds
+        /// the value(s).
         ECOR_FORCE_INLINE void on_set_value( auto& /*promise*/, auto&... /*value*/ ) noexcept
         {
         }
@@ -3226,8 +3450,8 @@ struct task_default_trace
         }
 
         /// Called from `return_value` — the coroutine body executed `co_return <expr>`. Fires
-        /// before `on_set_value` so a trace can observe the produced value at the point the
-        /// coroutine emits it.
+        /// before the coroutine's locals are destroyed and before `on_set_value`, so a trace can
+        /// observe the produced value at the point the coroutine emits it.
         ECOR_FORCE_INLINE void on_return( auto& /*promise*/, auto& /*value*/ ) noexcept
         {
         }
@@ -3247,15 +3471,16 @@ struct task_default_trace
         {
         }
 
-        /// Called when an exception escapes the coroutine body. The promise will translate it
-        /// into `set_error(task_error::task_unhandled_exception)` immediately after this hook.
+        /// Called when an exception escapes the coroutine body. The promise translates it into
+        /// `set_error(task_error::task_unhandled_exception)` once the coroutine has suspended for
+        /// the last time.
         ECOR_FORCE_INLINE void on_unhandled_exception( auto& /*promise*/ ) noexcept
         {
         }
 
-        /// Called from `final_suspend()` — the coroutine has finished executing and is about
-        /// to suspend for the last time. After this point the frame is inert and waiting to
-        /// be destroyed (followed eventually by `on_dealloc`).
+        /// Called from `final_suspend()`, when the body has returned or an exception has escaped
+        /// it. The completion is delivered once the coroutine has suspended, and the frame then
+        /// waits to be destroyed (followed eventually by `on_dealloc`).
         ECOR_FORCE_INLINE void on_final_suspend( auto& /*promise*/ ) noexcept
         {
         }
@@ -3315,7 +3540,6 @@ struct task_default_cfg
 
         static constexpr bool promise_owns_operations = false;
         static constexpr bool shared_await_suspend    = false;
-        static constexpr bool shared_return_value     = false;
         static constexpr bool debug_parent            = false;
 
         ECOR_FORCE_INLINE static task_error convert_error( task_error err ) noexcept
@@ -3332,9 +3556,6 @@ concept _task_cfg_promise_owns_operations = requires { requires CFG::promise_own
 
 template < typename CFG >
 concept _task_cfg_shared_await_suspend = requires { requires CFG::shared_await_suspend; };
-
-template < typename CFG >
-concept _task_cfg_shared_return_value = requires { requires CFG::shared_return_value; };
 
 template < typename CFG >
 concept _task_cfg_debug_parent = requires { requires CFG::debug_parent; };
@@ -3354,10 +3575,6 @@ concept _task_cfg_debug_parent = requires { requires CFG::debug_parent; };
 ///   a `co_await` reaches one out-of-line function per awaitable type, shared by every task type
 ///   with this configuration's promise base, instead of a copy per awaitable and task type: less
 ///   code when many task types await the same things, a little more for one awaited only once.
-/// - It may have a `static constexpr bool shared_return_value`, false when absent. When true,
-///   `co_return v` delivers `v` through one out-of-line function per task type instead of at every
-///   `co_return`: less code when several coroutines share a non-void task type, a little more for
-///   a type with a single one.
 /// - It may have a `static constexpr bool debug_parent`, false when absent. When true, a task
 ///   awaited by another task that sets it, directly or through adaptors such as `when_any`,
 ///   records that task's promise, so that `pprinter.py` prints the chain of awaiting tasks: one
@@ -3587,8 +3804,8 @@ using _promise_node_base_t =
 /// 2. The receiver completes at most once: `_cont_vtable` is cleared before a row is called, so
 ///    that a frame destroyed later, or by the receiver during the call, does not complete it
 ///    again. A started frame destroyed while `_cont_vtable` is set completes it stopped.
-/// 3. Every resumption goes through `_promise_type::_resume()`, which first destroys the operation
-///    state of the `co_await` it returns from, when the promise owns it.
+/// 3. Every resumption after a `co_await` of a sender goes through `_promise_type::_resume()`,
+///    which first destroys the operation state of that `co_await`, when the promise owns it.
 /// 4. A frame that a `_task_op` holds is destroyed only through `_destroy_coroutine()`, which
 ///    destroys the owned operation state and the node with it. `task` destroys a frame that was
 ///    never connected directly.
@@ -3599,7 +3816,6 @@ using _promise_node_base_t =
 /// - `OwnsAwaitedOp`: the promise destroys the operation state of the current `co_await`.
 /// - `DestructorFree`: no promise destructor; a started frame goes through `_destroy_frame()`.
 /// - `SharedSuspend`: one out-of-line `await_suspend` per awaitable type.
-/// - `SharedReturn`: one out-of-line delivery of `co_return`'s value per task type.
 /// - `DebugParent`: the promise records the promise of the task that awaits it.
 template <
     typename Trace,
@@ -3608,7 +3824,6 @@ template <
     bool OwnsAwaitedOp,
     bool DestructorFree,
     bool SharedSuspend,
-    bool SharedReturn,
     bool DebugParent >
 struct ECOR_EMPTY_BASES _promise_core : _promise_debug_base_t< DebugParent >,
                                         _promise_base,
@@ -3621,7 +3836,6 @@ struct ECOR_EMPTY_BASES _promise_core : _promise_debug_base_t< DebugParent >,
         static constexpr bool _owns_awaited_op      = OwnsAwaitedOp;
         static constexpr bool _destructor_free      = DestructorFree;
         static constexpr bool _shared_await_suspend = SharedSuspend;
-        static constexpr bool _shared_return_value  = SharedReturn;
         static constexpr bool _has_debug_parent     = DebugParent;
 
         static_assert(
@@ -3804,13 +4018,12 @@ using _promise_core_of = _promise_core<
     _task_cfg_promise_owns_operations< CFG >,
     _task_cfg_promise_owns_operations< CFG >,
     _task_cfg_shared_await_suspend< CFG >,
-    _task_cfg_shared_return_value< CFG >,
     _task_cfg_debug_parent< CFG > >;
 
 template < typename T >
 struct _awaitable_expected
 {
-        _bare_optional< T > val;
+        _manual_slot< T > val;
 
         template < typename... Args >
         void set_value( Args&&... args ) noexcept( std::is_nothrow_constructible_v< T, Args... > )
@@ -3880,10 +4093,8 @@ struct _task_awaitable_base
                 _promise->trace.on_await_resume( *this );
                 if constexpr ( std::same_as< value_type, void > )
                         return;
-                else {
-                        ECOR_ASSERT( _exp.val );
-                        return std::move( *_exp.val );
-                }
+                else
+                        return static_cast< value_type&& >( *_exp.val );
         }
 
         void _bind( PromiseCore* p ) noexcept
@@ -3954,6 +4165,12 @@ struct _task_awaitable : _task_awaitable_base< PromiseCore, ValueType >
                     "Awaitable op type must match the connected sender op" );
         }
 
+        /// The operation state's receiver points at this object, so a returned awaitable must be
+        /// built where it is used, never in a temporary. [class.temporary]/3 guarantees that for a
+        /// class whose copy constructor is not trivial. Never defined, because nothing calls it.
+        _task_awaitable( _task_awaitable const& ) noexcept;
+        _task_awaitable& operator=( _task_awaitable const& ) = delete;
+
         using _base::await_ready;
         using _base::await_resume;
 
@@ -4003,8 +4220,10 @@ struct _task_awaitable< PromiseCore, ValueType, Op >
                     Op( ( (S&&) sender ).connect( typename _base::_receiver{ ._self = this } ) );
         }
 
-        // The operation state holds this object's address.
-        _task_awaitable( _task_awaitable const& ) = delete;
+        /// Not trivial, so that a returned awaitable is never built in a temporary: the operation
+        /// state's receiver points at this object. Never defined, because nothing calls it.
+        _task_awaitable( _task_awaitable const& ) noexcept;
+        _task_awaitable& operator=( _task_awaitable const& ) = delete;
 
         using _base::await_ready;
         using _base::await_resume;
@@ -4085,26 +4304,32 @@ struct _suspend_awaiter
 inline constexpr _suspend_awaiter suspend{};
 
 /// The `return_value` or `return_void` of `Promise`, whichever its value type `Val` calls for: a
-/// promise may declare only one of them.
+/// promise may declare only one of them. `co_return` only records its outcome; the receiver is
+/// completed with it from the final awaiter's `await_suspend()`, once the coroutine is suspended.
 template < typename Promise, typename Val >
 struct _promise_return_mixin
 {
+        /// A body that catches an exception thrown after `co_return` may return again: the later
+        /// value replaces the earlier one.
         void return_value( Val v )
         {
                 auto* p = static_cast< Promise* >( this );
                 p->trace.on_return( *p, v );
-                if constexpr ( Promise::_shared_return_value )
-                        _return_shared( std::move( v ) );
-                else
-                        p->invoke_set_value( std::move( v ) );
+                _result.reset();
+                _result.emplace( (Val&&) v );
         }
 
-        /// Must stay out of line: every `co_return` calls it, and the coroutines of one task type
-        /// share one copy.
-        ECOR_NOINLINE void _return_shared( Val v )
+        /// Empties the slot, then hands its value to `deliver` as an rvalue.
+        template < typename F >
+        ECOR_FORCE_INLINE void _take_result( F&& deliver )
         {
-                static_cast< Promise* >( this )->invoke_set_value( std::move( v ) );
+                Val v = (Val&&) *_result;
+                _result.reset();
+                deliver( (Val&&) v );
         }
+
+private:
+        _manual_slot< Val > _result;
 };
 
 template < typename Promise >
@@ -4114,8 +4339,41 @@ struct _promise_return_mixin< Promise, void >
         {
                 auto* p = static_cast< Promise* >( this );
                 p->trace.on_return( *p );
-                p->invoke_set_value();
         }
+
+        template < typename F >
+        ECOR_FORCE_INLINE void _take_result( F&& deliver )
+        {
+                deliver();
+        }
+};
+
+/// Whether an exception escaped a task's body. Without exceptions it is empty and always unset.
+struct _exception_flag
+{
+#ifdef __cpp_exceptions
+        void set() noexcept
+        {
+                _set = true;
+        }
+
+        [[nodiscard]] bool is_set() const noexcept
+        {
+                return _set;
+        }
+
+private:
+        bool _set = false;
+#else
+        static void set() noexcept
+        {
+        }
+
+        [[nodiscard]] static constexpr bool is_set() noexcept
+        {
+                return false;
+        }
+#endif
 };
 
 /// Promise type for the task. This implements the promise interface required for C++ coroutines,
@@ -4140,8 +4398,16 @@ struct _promise_type
         using cfg_type   = typename Task::config_type;
         using trace_type = typename cfg_type::trace_type;
         using _base      = _promise_core_of< cfg_type, typename Task::_error_completions >;
-        using vtable =
-            _task_cont_vtable< typename Task::_error_completions, _value_setter_t< value_type > >;
+        using vtable     = _task_cont_vtable<
+            typename Task::_error_completions,
+            set_value_signature< value_type > >;
+
+        static_assert(
+            std::is_same_v< value_type, std::remove_cv_t< value_type > >,
+            "a task's value type must not be const or volatile" );
+        static_assert(
+            std::is_void_v< value_type > || std::is_nothrow_move_constructible_v< value_type >,
+            "a task's value type must be nothrow move constructible" );
 
         _promise_type( _promise_type const& )            = delete;
         _promise_type& operator=( _promise_type const& ) = delete;
@@ -4149,6 +4415,9 @@ struct _promise_type
         void*
         operator new( std::size_t const sz, task_context auto&& ctx, auto&&... /*args*/ ) noexcept
         {
+                static_assert(
+                    alignof( _promise_type ) <= alignof( std::max_align_t ),
+                    "Unsupported alignment" );
                 /// XXX: we can't guarantee noexcept of the subcalls - try/catch?
                 task_memory_resource& a = get_memory_resource( ctx );
                 void*                 p = _promise_base::_alloc( sz, a );
@@ -4242,18 +4511,19 @@ struct _promise_type
                 }
         }
 
+        /// Only records that the body threw; `_complete()` delivers the error.
         void unhandled_exception() noexcept
         {
                 this->trace.on_unhandled_exception( *this );
-                this->invoke_set_error(
-                    cfg_type::convert_error( task_error::task_unhandled_exception ) );
+                _threw.set();
         }
 
         void _resume()
         {
                 this->_destroy_await_op();
                 this->trace.on_resume( *this );
-                auto h = std::coroutine_handle< _promise_type >::from_promise( *this );
+                std::coroutine_handle<> const h =
+                    std::coroutine_handle< _promise_type >::from_promise( *this );
                 h.resume();
         }
 
@@ -4269,13 +4539,48 @@ struct _promise_type
                 }
         }
 
-        std::suspend_always final_suspend() noexcept
+        /// Completes the receiver from `await_suspend()`, where the coroutine is suspended, so
+        /// that the receiver may destroy the operation state, and with it the frame.
+        struct _final_awaiter
+        {
+                [[nodiscard]] constexpr bool await_ready() const noexcept
+                {
+                        return false;
+                }
+
+                void await_suspend( std::coroutine_handle< _promise_type > h ) noexcept
+                {
+                        h.promise()._complete();
+                }
+
+                void await_resume() const noexcept
+                {
+                }
+        };
+
+        _final_awaiter final_suspend() noexcept
         {
                 this->trace.on_final_suspend( *this );
-                // A non-void task whose body ends without `co_return` still has its receiver.
-                ECOR_ASSERT( !this->_cont_vtable );
                 return {};
         }
+
+        /// Completes the receiver with the task's result, or with
+        /// `task_error::task_unhandled_exception` when an exception escaped the body. The receiver
+        /// may destroy the coroutine, so nothing may touch `*this` afterwards.
+        ECOR_NOINLINE void _complete() noexcept
+        {
+                if ( _threw.is_set() ) {
+                        this->invoke_set_error(
+                            cfg_type::convert_error( task_error::task_unhandled_exception ) );
+                        return;
+                }
+                this->_take_result( [this]< typename... V >( V&&... v ) {
+                        this->invoke_set_value( (V&&) v... );
+                } );
+        }
+
+private:
+        ECOR_NO_UNIQUE_ADDRESS _exception_flag _threw;
 };
 
 /// Operation state for the task sender. This is the type returned by the connect() function of the
@@ -4364,8 +4669,8 @@ struct _task_op
 
         /// Destroy the task operation. Destroys the coroutine handle if valid, covering both
         /// coroutines still suspended mid-execution and coroutines parked at final_suspend
-        /// (done() == true). Because final_suspend returns suspend_always the runtime does not
-        /// free the frame automatically — the holder of the handle is responsible in all cases.
+        /// (done() == true). The final awaiter leaves the coroutine suspended, so the runtime does
+        /// not free the frame automatically — the holder of the handle is responsible in all cases.
         ///
         ~_task_op()
         {
@@ -4420,6 +4725,13 @@ struct _task_op
 ///   - set_stopped_t() - This is used to report that the task was stopped before it could complete,
 ///     either by the user or by the library.
 ///
+/// The value type must be nothrow move constructible, not `const` or `volatile`, and aligned to no
+/// more than `std::max_align_t`. The receiver gets the task's result from a `noexcept` context, so
+/// a completion that throws terminates.
+///
+/// A task may return a reference. It must not refer to a local of the coroutine: those are
+/// destroyed before the receiver gets it.
+///
 template < typename T, task_config CFG >
 struct task
 {
@@ -4431,11 +4743,7 @@ struct task
         using _error_completions = typename CFG::error_signatures;
 
         using completion_signatures =
-            _sigs_append_t< _error_completions, _value_setter_t< T >, set_stopped_t() >;
-
-        static_assert(
-            alignof( promise_type ) <= alignof( std::max_align_t ),
-            "Unsupported alignment" );
+            _sigs_append_t< _error_completions, set_value_signature< T >, set_stopped_t() >;
 
         /// Constructor used by promise_type for coroutine creation.
         task( std::coroutine_handle< promise_type > handle ) noexcept
@@ -5439,10 +5747,7 @@ private:
         /// One step of the restart loop.
         void _resume()
         {
-                if ( _op ) {
-                        _op->clear();  // explicitly free the done coroutine frame
-                        _op.reset();
-                }
+                _op.reset();
                 if ( _stop_src.stop_requested() ) {
                         broadcast( _done_src, []( auto& e ) {
                                 e.set_value();
@@ -5486,7 +5791,7 @@ private:
 
         _make_fn                         _make;
         ll_source< unit, set_value_t() > _done_src;
-        _bare_optional< _op_t >          _op;
+        _manual_slot< _op_t >            _op;
 };
 
 /// Owns a `task<void, CFG>` that restarts automatically, it is provided with a factory to create
@@ -5581,7 +5886,7 @@ struct _wait_until_stopped
                         _op* op;
                 };
 
-                _bare_optional< inplace_stop_callback< cb_t > > _cb;
+                _manual_slot< inplace_stop_callback< cb_t > > _cb;
         };
 
         template < receiver R >
@@ -7094,7 +7399,7 @@ private:
                 }
         };
 
-        _bare_optional< inplace_stop_callback< _fire > > _cb;
+        _manual_slot< inplace_stop_callback< _fire > > _cb;
 };
 
 template < typename Op >
@@ -7790,10 +8095,12 @@ struct _queue_traits
 
         static constexpr bool derived = _queue_cfg_derived_elements< CFG >;
 
+        /// True when a producer may park for its memory: the queue has `push()`.
+        static constexpr bool producers_park = CFG::push_api != async_queue_api::try_only;
+
         /// True when something may wait for an item to leave the queue: a producer parked for
         /// its memory, or a pending `close()`.
-        static constexpr bool serves_takes =
-            CFG::push_api != async_queue_api::try_only || CFG::is_closeable;
+        static constexpr bool serves_takes = producers_park || CFG::is_closeable;
 
         /// True when no pushed type has a vtable: every element type is trivially copyable and
         /// the queue admits no derived types.
@@ -8110,7 +8417,7 @@ struct async_queue
         /// waiting for its memory.
         void _release_kept( _queue_node& n )
         {
-                _core.template _release_kept< CFG::push_api != async_queue_api::try_only >( n );
+                _core.template _release_kept< _traits::producers_park >( n );
         }
 
         /// Internal — park `w` as a consumer, handing it the oldest item at once if there is
@@ -8487,7 +8794,6 @@ struct event_pump
         ~event_pump()
         {
                 ECOR_ASSERT( !_op );
-                _op.reset();
                 if ( auto* n = this->_kept ) {
                         if constexpr ( Queue::_traits::call )
                                 if ( n->_desc->kind == _queue_node_kind::call ) {
@@ -8564,12 +8870,12 @@ private:
                 if ( _queue_node* n = this->_kept ) {
                         _event_t::_visit_at(
                             n->_desc->index, Queue::_payload( *n ), [&]( auto& e ) {
-                                    _op.emplace_from( [&] {
+                                    _op.emplace( [&] {
                                             return ecor::handle( _ctx, _h, e )
                                                 .connect( _handler_recv{ this } );
                                     } );
                             } );
-                        _op->start();
+                        _op->value.start();
                         return;
                 }
 
@@ -8640,7 +8946,7 @@ private:
         Queue&                         _q;
         ECOR_NO_UNIQUE_ADDRESS Handler _h;
 
-        _bare_optional< _handler_op_t > _op;
+        std::optional< _call_result< _handler_op_t > > _op;
         /// The queue closed under the pump; only a closeable queue does.
         ECOR_NO_UNIQUE_ADDRESS std::conditional_t< _closeable, bool, _absent< bool > >
                                _queue_done{};

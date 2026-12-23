@@ -392,7 +392,7 @@ GCC dispatches a coroutine's resume index through two jump tables, one for the d
 one for resume. Once no suspension point has destroy code, it turns the destroy table into range
 checks and bit tests that fall into a `udf` trap, and places that trap before the resume table;
 `tbb` and `tbh` branch forward only, so the resume table falls back to 4-byte words. A
-trivially destructible `_bare_optional< T >` for trivial `T` made the owning awaitables of
+trivially destructible `_manual_slot< T >` for trivial `T` made the owning awaitables of
 `int`-valued senders destroy-free and showed both sides: a coroutine whose resume table was
 already 4-byte words lost its destroy table outright (−1076 on one of 140 awaits), one with
 `tbb`/`tbh` tables paid the fallback (+28 to +58), and one whose destroy dispatch was a single
@@ -451,7 +451,11 @@ an `unsigned char`, the one type whose indeterminate value the move constructor 
 `co_return v` delivering through one `ECOR_NOINLINE` member per task type instead of inline at
 every `co_return` is the out-of-line trade-off again: −21820, every program −0.2% to −1.1%, but
 101 probes with few coroutines per non-void task type larger by up to 76, so it became the
-opt-in flag `shared_return_value`. Measured together the two show only 8 probes larger:
+opt-in flag `shared_return_value`. Once `co_return` only stored the value and delivery moved to
+the final awaiter, the shared call wrapped a placement new and cost more than it saved, up to
++24,480 on the 1000-coroutine owning program with LTO, and the flag was removed: an out-of-line
+helper pays only while the code it replaces is large. Measured together the two show only 8
+probes larger:
 `lazyerr`'s saving hides the other's cost, so measure each change on its own
 (`doc/plans/ramps.md`).
 
@@ -1045,7 +1049,8 @@ has not been re-measured since.
 
 ### A hand-rolled optional: clear the flag inline, destroy out of line, skip both for trivial types
 
-`_bare_optional< T >`, whose `emplace()` requires emptiness, replaced a union-and-flag, an
+`_manual_slot< T >`, `_bare_optional` at the time, whose `emplace()` requires emptiness, replaced a
+union-and-flag, an
 enum-and-union, two `std::optional`s and a single-alternative `inplace_variant`. Its `reset()`
 shape decides the bytes. Fully inline, it cost the coroutine firmware +48 / +46: a task holder
 resets at two sites, and `std::optional`'s shared out-of-line `_M_reset` had held the operation
@@ -1094,10 +1099,80 @@ before the deletions, was −14 per pump but +10 to +22 on call queues, because 
 went through the call-aware `_release()` and always serviced the core. A change that removes a
 structure's last user is worth a review pass for everything that structure's users needed.
 
-`circular_buffer_memory::_pick_index` widens `_next` with `std::size_t{ _next } + sizeof( _node )`
-before adding, where `_next + sizeof( _node )` has the same value: the explicit widening is 22
-bytes smaller on the two arena probes over several memory resources. Integer promotion order can
-move bytes; measure a "redundant" cast before removing it.
+`circular_buffer_memory::_pick_index` adds `sizeof( _node )` to a `std::size_t` copy of `_next`,
+not to `_next` itself, where the two have the same value: the widening before the add was 22 bytes
+smaller on the two arena probes over several memory resources. Integer promotion order can move
+bytes; measure a "redundant" cast before removing it.
+
+### A placement loop run at most twice beats two written-out placements
+
+Both ring resources place a block behind the newest one, or else at the buffer's start. Written as
+one loop over those two places, the align-and-fit code is compiled once: `fifo_buffer_memory`'s
+straight-line form measured +34, and folding `circular_buffer_memory::_pick_index()`'s three
+branches into such a loop shrank every program that uses it by 26 to 214 bytes. Sharing that
+loop between the two resources as a free function cost fifo +16 per multi-type queue, because it
+must then set up three limits and pick which offset to store, and gained nothing: the function is
+inlined into each caller, so a program with both still carries two copies. As a member of the one
+resource that used it, returning the index instead of filling an out-parameter, it was 2 to 12
+bytes smaller again.
+
+### A result kept in the promise moves every local further into the frame
+
+A task that completes from `final_suspend()`, as `std::execution::task` does, must keep its result
+until then. The promise keeps it in a `_manual_slot`. The code that keeps the result is a few
+bytes, but every local moves further into the frame, and past the offsets of the short Thumb loads
+and stores a large coroutine's instructions take the 4-byte encodings. With a flag beside every
+result it cost 92,962 bytes over the suite against the task's earlier completion from
+`return_value`. Without the flag where the value is trivial and assignable, in the promise and in
+the awaitable that receives a child's value, it costs nothing in total (−50 bytes): programs −1.2%
+to +0.0%, and −0.1% to +1.0% in the owning configuration. About 64,000 of those
+bytes come from the promise and 29,000 from the awaitable; each flag was a store and 4 bytes of
+frame. A few `task` probes grow by up to 300 bytes.
+
+`std::optional` in place of the flagged `_manual_slot` measured +44,886 over the suite, no probe
+smaller: programs +0.04% to +0.8%.
+
+Keeping a trivially copyable result in promise storage the finished body leaves idle (the awaited
+operation's slot, else the stop token) costs less, but it is unsound: the temporaries of
+`co_return co_await s;` are destroyed after the store, and a body that catches an exception thrown
+after `co_return` carries on with that storage overwritten. Do not reuse storage the body can
+still reach.
+
+Keeping it in front of the frame, beside the memory resource and size the allocation already keeps
+there, leaves the locals where they were and measured 88,186 bytes less than the member. It is
+declined: it finds the result through `coroutine_handle::address()`, which the standard does not
+promise to be the pointer `operator new` returned.
+
+Destroying the frame later instead, with a marker in the continuation pointer and no stored result,
+cost more, +195,678: a check at every place a task's operation state is destroyed and at every
+`co_return`.
+
+Handing a value-less awaitable's receiver the promise, to keep it off an awaitable the ABI may
+return in registers and copy, cost about 180,000 bytes, +4% on probes with many awaits: every
+`co_await` site then computes and passes the promise. A declared, never-defined copy constructor
+makes the awaitable non-trivial for calls, so it is built in place, at no cost on Arm, where
+AAPCS returns any composite over 4 bytes through memory anyway. A one-byte value slot, which kept
+the 64-bit hosts' awaitable off 16 bytes, left RV32 exposed.
+
+### State that only exceptions need goes in a type that is empty without them
+
+A task that completes from `final_suspend()` needs to know there whether the body threw. A mark in
+the promise that every build checks cost 27,358 bytes over the suite. `_exception_flag` is empty and
+constantly unset without `__cpp_exceptions`, and costs those builds nothing.
+
+Rethrowing from `unhandled_exception()` and catching in `_resume()` also costs them nothing, but is
+declined: a coroutine that an awaiter resumes directly throws at that awaiter and never completes
+its receiver, and where clang inlines the `throw;`, an endless body loses its final suspend point
+and has its locals destroyed twice (<https://github.com/llvm/llvm-project/issues/61900>). With
+`-fexceptions`, over 210 probes, the flag is 69,952 bytes of code larger and 62,036 bytes of unwind
+tables smaller than an out-of-line rethrow, programs −0.1% to +0.8% with both counted, and it adds
+4 bytes to each promise.
+
+### Resume through `coroutine_handle<>`
+
+`coroutine_handle< P >::resume()` is another function for every promise type `P`. Converting to
+`coroutine_handle<>` first shares one: 1,706 bytes less over 210 probes, up to 1,048 of them in one
+program with LTO.
 
 ### Measure the shape of a lifetime fix too
 

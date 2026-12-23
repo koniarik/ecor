@@ -31,6 +31,7 @@
 #include <mutex>
 #include <semaphore>
 #include <sstream>
+#include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -48,6 +49,7 @@
 #include <map>
 #include <numeric>
 #include <random>
+#include <set>
 #include <variant>
 #include <vector>
 
@@ -922,6 +924,46 @@ TEST_CASE( "_none_derived_from_another - no type in a pack derives from another"
         static_assert( !_none_derived_from_another< bi_a, bi_a2 > );
         static_assert( !_none_derived_from_another< bi_a2, bi_b, bi_a > );
         static_assert( !_none_derived_from_another< bi_b, bi_ab > );
+}
+
+template < typename... Ts >
+struct ut_list
+{
+};
+
+TEST_CASE( "_unique_into_t - drops every type after its first occurrence" )
+{
+        static_assert( std::same_as< _unique_into_t< ut_list >, ut_list<> > );
+        static_assert( std::same_as< _unique_into_t< ut_list, int >, ut_list< int > > );
+        static_assert( std::same_as<
+                       _unique_into_t< ut_list, int, char, int, long, char >,
+                       ut_list< int, char, long > > );
+        static_assert( std::same_as<
+                       _unique_into_t< std::tuple, int const, int >,
+                       std::tuple< int const, int > > );
+}
+
+TEST_CASE( "_tuple_cat_t - the tuple of every element in order" )
+{
+        static_assert( std::same_as< _tuple_cat_t<>, std::tuple<> > );
+        static_assert( std::same_as< _tuple_cat_t< std::tuple< int > >, std::tuple< int > > );
+        static_assert( std::same_as<
+                       _tuple_cat_t< std::tuple< int, char >, std::tuple<>, std::tuple< int& > >,
+                       std::tuple< int, char, int& > > );
+}
+
+TEST_CASE( "_is_value_sig and _set_value_of_tuple_t" )
+{
+        static_assert( _is_value_sig< set_value_t() > );
+        static_assert( _is_value_sig< set_value_t( int, char ) > );
+        static_assert( !_is_value_sig< set_error_t( int ) > );
+        static_assert( !_is_value_sig< set_stopped_t() > );
+        static_assert( std::same_as<
+                       _set_value_of_tuple_t< std::tuple<> >,
+                       completion_signatures< set_value_t() > > );
+        static_assert( std::same_as<
+                       _set_value_of_tuple_t< std::tuple< int, char& > >,
+                       completion_signatures< set_value_t( int, char& ) > > );
 }
 
 TEST_CASE( "_uint_for_t - the smallest unsigned type that holds a value" )
@@ -1985,6 +2027,104 @@ static task< void, Cfg > ss_void_awaiter( task_ctx&, ss_source_t& src, int& out 
         out = co_await src.schedule();
 }
 
+/// Logs which completion a task delivered.
+struct js_log_recv
+{
+        using receiver_concept = receiver_t;
+
+        std::vector< std::string >* log;
+        inplace_stop_source*        parent = nullptr;
+
+        void set_value() noexcept
+        {
+                log->push_back( "value" );
+        }
+
+        void set_error( auto&& /*e*/ ) noexcept
+        {
+                log->push_back( "error" );
+        }
+
+        void set_stopped() noexcept
+        {
+                log->push_back( "stopped" );
+        }
+
+        [[nodiscard]] stop_token_env< inplace_stop_token > get_env() const noexcept
+        {
+                return { parent ? parent->get_token() : inplace_stop_token{} };
+        }
+};
+
+static task< void > js_awaits_just_stopped( task_ctx&, bool& after )
+{
+        co_await ecor::just_stopped();
+        after = true;
+}
+
+TEST_CASE( "just_stopped - completes stopped when started" )
+{
+        static_assert( std::same_as<
+                       _sender_completions_t< _just_stopped const, empty_env >,
+                       completion_signatures< set_stopped_t() > > );
+
+        wa_log log;
+        SUBCASE( "through the member" )
+        {
+                auto op = ecor::just_stopped().connect( wa_recv{ &log } );
+                op.start();
+        }
+        SUBCASE( "through connect() on the variable" )
+        {
+                auto op = ecor::connect( ecor::just_stopped(), wa_recv{ &log } );
+                op.start();
+        }
+        CHECK( log.stops == 1 );
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "just_stopped - co_await in a task ends the task stopped" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        std::vector< std::string > log;
+        bool                       after = false;
+
+        auto op = js_awaits_just_stopped( ctx, after ).connect( js_log_recv{ &log } );
+        op.start();
+        while ( ctx.core.run_once() ) {
+        }
+        CHECK( log == std::vector< std::string >{ "stopped" } );
+        CHECK_FALSE( after );
+}
+
+TEST_CASE( "just_stopped - a receiver may destroy the operation in set_stopped" )
+{
+        std::vector< std::string > log;
+        op_slot                    slot;
+        auto&                      op = slot.emplace_from( [&] {
+                return ecor::just_stopped().connect( self_destroying_recv{ &log, &slot } );
+        } );
+        op.start();
+        CHECK( log == std::vector< std::string >{ "stopped" } );
+        CHECK( slot.untouched() );
+}
+
+TEST_CASE( "just_stopped - as a when_any operand, it stops the others" )
+{
+        wa_source_t a;
+        wa_log      log;
+        auto op = ecor::when_any( ecor::just_stopped(), a.schedule() ).connect( wa_recv{ &log } );
+        op.start();
+        CHECK( log.calls() == 0 );
+        CHECK( a.query_next() == nullptr );
+        CHECK( log.stops == 1 );
+        CHECK( log.calls() == 1 );
+}
+
+template < typename Cfg >
+static task< int, Cfg > tc_returns_int( task_ctx&, std::vector< std::string >& log );
+
 TEST_CASE( "_task_cfg_shared_await_suspend - false unless the configuration sets it" )
 {
         static_assert( !_task_cfg_shared_await_suspend< task_default_cfg > );
@@ -2074,17 +2214,6 @@ TEST_CASE_TEMPLATE(
         CHECK( values == 1 );
 }
 
-struct _shared_return_cfg : task_default_cfg
-{
-        static constexpr bool shared_return_value = true;
-};
-
-struct _owning_shared_return_cfg : task_default_cfg
-{
-        static constexpr bool promise_owns_operations = true;
-        static constexpr bool shared_return_value     = true;
-};
-
 struct sr_ptr_recv
 {
         using receiver_concept = receiver_t;
@@ -2134,19 +2263,7 @@ static task< void, Cfg > sr_void( task_ctx& )
         co_return;
 }
 
-TEST_CASE( "_task_cfg_shared_return_value - false unless the configuration sets it" )
-{
-        static_assert( !_task_cfg_shared_return_value< task_default_cfg > );
-        static_assert( !_task_cfg_shared_return_value< _undeclared_flag_cfg > );
-        static_assert( _task_cfg_shared_return_value< _shared_return_cfg > );
-        static_assert( _task_cfg_shared_return_value< _owning_shared_return_cfg > );
-}
-
-TEST_CASE_TEMPLATE(
-    "shared_return_value - co_return delivers as without it",
-    Cfg,
-    _shared_return_cfg,
-    _owning_shared_return_cfg )
+TEST_CASE_TEMPLATE( "task - co_return delivers its value", Cfg, task_default_cfg, _owning_cfg )
 {
         nd_mem   mem;
         task_ctx ctx{ mem };
@@ -2186,6 +2303,1033 @@ TEST_CASE_TEMPLATE(
                 op.start();
                 ctx.core.run_once();
                 CHECK( values == 1 );
+        }
+}
+
+/// Logs `name` when destroyed, so a test sees where a coroutine's local ends.
+struct tc_local
+{
+        std::vector< std::string >* log;
+        std::string                 name;
+
+        ~tc_local()
+        {
+                log->push_back( name );
+        }
+};
+
+template < typename Cfg >
+static task< int, Cfg > tc_returns_int( task_ctx&, std::vector< std::string >& log )
+{
+        tc_local local{ &log, "local" };
+        co_return 42;
+}
+
+template < typename Cfg >
+static task< void, Cfg > tc_returns_void( task_ctx&, std::vector< std::string >& log )
+{
+        tc_local local{ &log, "local" };
+        co_return;
+}
+
+template < typename Cfg >
+static task< int, Cfg > tc_throws( task_ctx&, std::vector< std::string >& log )
+{
+        tc_local local{ &log, "local" };
+        throw std::runtime_error( "tc" );
+        co_return 1;
+}
+
+template < typename Cfg >
+static task< int, Cfg > tc_awaits_thrower( task_ctx& ctx, std::vector< std::string >& log )
+{
+        co_return co_await tc_throws< Cfg >( ctx, log );
+}
+
+/// Receiver that records its completion after the task's locals, and destroys its own operation
+/// state, which lives in `slot`.
+struct tc_destroying_recv
+{
+        using receiver_concept = receiver_t;
+
+        std::vector< std::string >* log;
+        op_slot*                    slot;
+        int*                        value = nullptr;
+
+        void set_value( int v )
+        {
+                if ( value )
+                        *value = v;
+                log->push_back( "value" );
+                slot->destroy();
+        }
+
+        void set_value()
+        {
+                log->push_back( "value" );
+                slot->destroy();
+        }
+
+        void set_error( auto&& /*err*/ )
+        {
+                log->push_back( "error" );
+                slot->destroy();
+        }
+
+        void set_stopped()
+        {
+                log->push_back( "stopped" );
+                slot->destroy();
+        }
+
+        [[nodiscard]] empty_env get_env() const noexcept
+        {
+                return {};
+        }
+};
+
+TEST_CASE_TEMPLATE(
+    "task - a receiver may destroy the operation in the completion of co_return",
+    Cfg,
+    task_default_cfg,
+    _owning_cfg )
+{
+        poison_mem                 mem;
+        task_ctx                   ctx{ mem };
+        std::vector< std::string > log;
+        op_slot                    slot;
+        int                        value = 0;
+
+        SUBCASE( "a value" )
+        {
+                slot.emplace_from( [&] {
+                            return tc_returns_int< Cfg >( ctx, log )
+                                .connect( tc_destroying_recv{ &log, &slot, &value } );
+                    } )
+                    .start();
+                ctx.core.run_once();
+                CHECK( value == 42 );
+        }
+        SUBCASE( "void" )
+        {
+                slot.emplace_from( [&] {
+                            return tc_returns_void< Cfg >( ctx, log )
+                                .connect( tc_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                ctx.core.run_once();
+        }
+
+        // The receiver is completed after the coroutine's locals are destroyed.
+        CHECK( log == std::vector< std::string >{ "local", "value" } );
+        CHECK( slot.untouched() );
+        CHECK( mem.all_freed() );
+        CHECK( mem.freed_untouched() );
+}
+
+TEST_CASE_TEMPLATE(
+    "task - a receiver may destroy the operation in the completion of an exception",
+    Cfg,
+    task_default_cfg,
+    _owning_cfg )
+{
+        poison_mem                 mem;
+        task_ctx                   ctx{ mem };
+        std::vector< std::string > log;
+        op_slot                    slot;
+
+        SUBCASE( "the task's own exception" )
+        {
+                slot.emplace_from( [&] {
+                            return tc_throws< Cfg >( ctx, log )
+                                .connect( tc_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                ctx.core.run_once();
+        }
+        SUBCASE( "a child task's exception reaching its parent" )
+        {
+                slot.emplace_from( [&] {
+                            return tc_awaits_thrower< Cfg >( ctx, log )
+                                .connect( tc_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                while ( ctx.core.run_once() ) {
+                }
+        }
+
+        CHECK( log == std::vector< std::string >{ "local", "error" } );
+        CHECK( slot.untouched() );
+        CHECK( mem.all_freed() );
+        CHECK( mem.freed_untouched() );
+}
+
+template < typename Cfg >
+static task< int, Cfg > tc_ends_stopped( task_ctx&, std::vector< std::string >& log )
+{
+        tc_local local{ &log, "local" };
+        co_await just_stopped();
+        co_return 1;
+}
+
+template < typename Cfg >
+static task< int, Cfg > tc_yields_error( task_ctx&, std::vector< std::string >& log )
+{
+        tc_local local{ &log, "local" };
+        co_yield with_error( task_error::task_unfinished );
+        co_return 1;
+}
+
+template < typename Cfg >
+static task< int, Cfg > tc_awaits_error( task_ctx&, std::vector< std::string >& log )
+{
+        tc_local local{ &log, "local" };
+        co_await just_error( task_error::task_unfinished );
+        co_return 1;
+}
+
+template < typename Cfg >
+static task< int, Cfg > tc_suspends_twice( task_ctx&, std::vector< std::string >& log )
+{
+        tc_local local{ &log, "local" };
+        co_await suspend;
+        co_await suspend;
+        co_return 1;
+}
+
+template < auto V >
+struct tc_constant
+{
+};
+
+template < typename Cfg, auto Child >
+static task< int, Cfg > tc_awaits_child( task_ctx& ctx, std::vector< std::string >& log )
+{
+        tc_local local{ &log, "parent" };
+        co_return co_await Child( ctx, log );
+}
+
+/// Runs `Coro` with a receiver that destroys the operation in its completion. A stop is requested
+/// after the first step.
+template < auto Coro >
+static std::vector< std::string > tc_run_destroying()
+{
+        poison_mem                 mem;
+        task_ctx                   ctx{ mem };
+        std::vector< std::string > log;
+        op_slot                    slot;
+        inplace_stop_source        stop;
+        slot.emplace_from( [&] {
+                    return Coro( ctx, log )
+                        .connect( self_destroying_recv{ &log, &slot, stop.get_token() } );
+            } )
+            .start();
+        ctx.core.run_once();
+        stop.request_stop();
+        while ( ctx.core.run_once() ) {
+        }
+        CHECK( slot.untouched() );
+        CHECK( mem.all_freed() );
+        CHECK( mem.freed_untouched() );
+        return log;
+}
+
+TEST_CASE_TEMPLATE(
+    "task - a receiver may destroy the operation when the body does not finish",
+    Cfg,
+    task_default_cfg,
+    _owning_cfg )
+{
+        using log_t = std::vector< std::string >;
+
+        // The frame, with its locals, goes inside the completion.
+        SUBCASE( "the task's own completion" )
+        {
+                log_t const stopped{ "stopped", "local" };
+                log_t const error{ "error", "local" };
+                CHECK( tc_run_destroying< &tc_ends_stopped< Cfg > >() == stopped );
+                CHECK( tc_run_destroying< &tc_yields_error< Cfg > >() == error );
+                CHECK( tc_run_destroying< &tc_awaits_error< Cfg > >() == error );
+                CHECK( tc_run_destroying< &tc_suspends_twice< Cfg > >() == stopped );
+        }
+        SUBCASE( "a child's completion that ends its parent" )
+        {
+                auto run = []< auto Child >( tc_constant< Child > ) {
+                        auto log = tc_run_destroying< &tc_awaits_child< Cfg, Child > >();
+                        REQUIRE( log.size() == 3 );
+                        std::string const completion = log.front();
+                        CHECK( std::ranges::count( log, "local" ) == 1 );
+                        CHECK( std::ranges::count( log, "parent" ) == 1 );
+                        return completion;
+                };
+                CHECK( run( tc_constant< &tc_ends_stopped< Cfg > >{} ) == "stopped" );
+                CHECK( run( tc_constant< &tc_yields_error< Cfg > >{} ) == "error" );
+                CHECK( run( tc_constant< &tc_awaits_error< Cfg > >{} ) == "error" );
+                CHECK( run( tc_constant< &tc_suspends_twice< Cfg > >{} ) == "stopped" );
+        }
+}
+
+TEST_CASE( "task - a task that finishes last may be destroyed by its combinator's receiver" )
+{
+        poison_mem                            mem;
+        task_ctx                              ctx{ mem };
+        std::vector< std::string >            log;
+        op_slot                               slot;
+        ll_source< unit, set_value_t( int ) > src;
+
+        SUBCASE( "when_any" )
+        {
+                slot.emplace_from( [&] {
+                            return when_any(
+                                       src.schedule(),
+                                       tc_returns_int< task_default_cfg >( ctx, log ) )
+                                .connect( tc_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                // The source wins before the task has run; the task then finishes last.
+                src.query_next()->set_value( 1 );
+                CHECK( log.empty() );
+                ctx.core.run_once();
+        }
+        SUBCASE( "then" )
+        {
+                slot.emplace_from( [&] {
+                            return ( tc_returns_int< task_default_cfg >( ctx, log ) |
+                                     then( []( int v ) {
+                                             return v;
+                                     } ) )
+                                .connect( tc_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                ctx.core.run_once();
+        }
+
+        CHECK( log == std::vector< std::string >{ "local", "value" } );
+        CHECK( slot.untouched() );
+        CHECK( mem.all_freed() );
+        CHECK( mem.freed_untouched() );
+}
+
+template < typename Cfg >
+static task< wa_counted, Cfg > tc_returns_counted( task_ctx& )
+{
+        co_return wa_counted{ 5 };
+}
+
+struct tc_counted_recv
+{
+        using receiver_concept = receiver_t;
+
+        int* delivered;
+
+        void set_value( wa_counted c )
+        {
+                *delivered = c.v;
+        }
+
+        void set_error( auto&& /*err*/ )
+        {
+                *delivered = -1;
+        }
+
+        void set_stopped()
+        {
+                *delivered = -2;
+        }
+
+        [[nodiscard]] empty_env get_env() const noexcept
+        {
+                return {};
+        }
+};
+
+TEST_CASE_TEMPLATE(
+    "task - the value stored at co_return is destroyed once delivered",
+    Cfg,
+    task_default_cfg,
+    _owning_cfg )
+{
+        static_assert( !std::is_trivially_copyable_v< wa_counted > );
+        wa_counted::alive = 0;
+        nd_mem   mem;
+        task_ctx ctx{ mem };
+        int      delivered = 0;
+        {
+                auto op = tc_returns_counted< Cfg >( ctx ).connect( tc_counted_recv{ &delivered } );
+                op.start();
+                ctx.core.run_once();
+                CHECK( delivered == 5 );
+                CHECK( wa_counted::alive == 0 );
+        }
+        CHECK( wa_counted::alive == 0 );
+        CHECK( mem.live == 0 );
+}
+
+template < typename Cfg >
+static task< std::string, Cfg > tc_returns_string( task_ctx& )
+{
+        co_return std::string( 64, 'x' );
+}
+
+/// Destroys its operation state, which lives in `slot`, and only then reads the value it was
+/// handed by reference.
+template < typename T >
+struct tc_late_reader
+{
+        using receiver_concept = receiver_t;
+
+        op_slot* slot;
+        T*       out;
+
+        void set_value( T&& v )
+        {
+                auto* o = out;
+                slot->destroy();
+                *o = std::move( v );
+        }
+
+        void set_error( auto&& /*err*/ )
+        {
+                slot->destroy();
+        }
+
+        void set_stopped()
+        {
+                slot->destroy();
+        }
+
+        [[nodiscard]] empty_env get_env() const noexcept
+        {
+                return {};
+        }
+};
+
+TEST_CASE_TEMPLATE(
+    "task - a result in storage of its own outlives the operation the receiver destroys",
+    Cfg,
+    task_default_cfg,
+    _owning_cfg )
+{
+        poison_mem  mem;
+        task_ctx    ctx{ mem };
+        op_slot     slot;
+        std::string out;
+        slot.emplace_from( [&] {
+                    return tc_returns_string< Cfg >( ctx ).connect(
+                        tc_late_reader< std::string >{ &slot, &out } );
+            } )
+            .start();
+        ctx.core.run_once();
+        CHECK( out == std::string( 64, 'x' ) );
+        CHECK( slot.untouched() );
+        CHECK( mem.all_freed() );
+        CHECK( mem.freed_untouched() );
+}
+
+/// Records where the string it is given lives.
+template < typename T >
+struct tc_reference_recv
+{
+        using receiver_concept = receiver_t;
+
+        std::string const** out;
+
+        void set_value( T v ) noexcept
+        {
+                *out = std::addressof( v );
+        }
+
+        void set_error( task_error /*err*/ ) noexcept
+        {
+        }
+
+        void set_stopped() noexcept
+        {
+        }
+
+        [[nodiscard]] empty_env get_env() const noexcept
+        {
+                return {};
+        }
+};
+
+template < typename T, typename Cfg >
+static task< T, Cfg > tc_returns_reference( task_ctx&, std::string& s )
+{
+        co_return static_cast< T >( s );
+}
+
+template < typename T, typename Cfg >
+static task< void, Cfg >
+tc_awaits_reference( task_ctx& ctx, std::string& s, std::string const*& out )
+{
+        decltype( auto ) r = co_await tc_returns_reference< T, Cfg >( ctx, s );
+        static_assert( std::same_as< decltype( r ), T > );
+        out = std::addressof( r );
+}
+
+TEST_CASE_TEMPLATE(
+    "task - a reference value type",
+    T,
+    std::string&,
+    std::string const&,
+    std::string&& )
+{
+        nd_mem             mem;
+        task_ctx           ctx{ mem };
+        std::string        s   = "abc";
+        std::string const* out = nullptr;
+        SUBCASE( "delivered to a receiver" )
+        {
+                auto op = tc_returns_reference< T, task_default_cfg >( ctx, s ).connect(
+                    tc_reference_recv< T >{ &out } );
+                op.start();
+                ctx.core.run_once();
+                CHECK( out == &s );
+        }
+        SUBCASE( "awaited by a task" )
+        {
+                auto op = tc_awaits_reference< T, task_default_cfg >( ctx, s, out )
+                              .connect( _dummy_receiver{} );
+                op.start();
+                while ( ctx.core.run_once() ) {
+                }
+                CHECK( out == &s );
+        }
+        SUBCASE( "awaited by a task that owns the operation" )
+        {
+                auto op = tc_awaits_reference< T, _owning_cfg >( ctx, s, out )
+                              .connect( _dummy_receiver{} );
+                op.start();
+                while ( ctx.core.run_once() ) {
+                }
+                CHECK( out == &s );
+        }
+        CHECK( s == "abc" );
+}
+
+/// Holds a task that returns this type, which is incomplete where the task is named.
+struct tc_node
+{
+        int                              value = 0;
+        std::optional< task< tc_node > > next;
+};
+
+static task< tc_node > tc_returns_node( task_ctx& ctx, int depth )
+{
+        tc_node n{ .value = depth, .next = {} };
+        if ( depth > 0 )
+                n.next.emplace( tc_returns_node( ctx, depth - 1 ) );
+        co_return n;
+}
+
+static task< void > tc_walks_nodes( task_ctx& ctx, std::vector< int >& seen )
+{
+        tc_node n = co_await tc_returns_node( ctx, 2 );
+        seen.push_back( n.value );
+        while ( n.next ) {
+                task< tc_node > next = std::move( *n.next );
+                n                    = co_await std::move( next );
+                seen.push_back( n.value );
+        }
+}
+
+TEST_CASE( "task - a value type that holds a task returning it" )
+{
+        nd_mem             mem;
+        task_ctx           ctx{ mem };
+        std::vector< int > seen;
+        {
+                auto op = tc_walks_nodes( ctx, seen ).connect( _dummy_receiver{} );
+                op.start();
+                while ( ctx.core.run_once() )
+                        ;
+        }
+        CHECK( seen == std::vector< int >{ 2, 1, 0 } );
+        CHECK( mem.live == 0 );
+}
+
+struct tc_two_pointers
+{
+        void* a;
+        void* b;
+
+        bool operator==( tc_two_pointers const& ) const = default;
+};
+
+struct tc_three_pointers
+{
+        void* a;
+        void* b;
+        void* c;
+
+        bool operator==( tc_three_pointers const& ) const = default;
+};
+
+template < typename T, typename Cfg >
+static task< T, Cfg > tc_returns_given( task_ctx&, T v )
+{
+        co_return v;
+}
+
+template < typename T, typename Cfg >
+static task< T, Cfg > tc_returns_child_result( task_ctx& ctx, T v )
+{
+        co_return co_await tc_returns_given< T, Cfg >( ctx, v );
+}
+
+/// A child returns `v` to a parent that returns it to a receiver destroying the operation.
+template < typename T, typename Cfg >
+static void tc_check_result_roundtrip( T v )
+{
+        poison_mem mem;
+        task_ctx   ctx{ mem };
+        op_slot    slot;
+        T          out{};
+        slot.emplace_from( [&] {
+                    return tc_returns_child_result< T, Cfg >( ctx, v ).connect(
+                        tc_late_reader< T >{ &slot, &out } );
+            } )
+            .start();
+        ctx.core.run_once();  // the parent starts the child
+        ctx.core.run_once();  // the child returns
+        ctx.core.run_once();  // the parent returns
+        CHECK( !ctx.core.run_once() );
+        CHECK( out == v );
+        CHECK( slot.untouched() );
+        CHECK( mem.all_freed() );
+        CHECK( mem.freed_untouched() );
+}
+
+TEST_CASE_TEMPLATE(
+    "task - trivially copyable results of several sizes",
+    Cfg,
+    task_default_cfg,
+    _owning_cfg )
+{
+        int x = 0, y = 0, z = 0;
+        tc_check_result_roundtrip< std::uint64_t, Cfg >( 0x1122334455667788ULL );
+        tc_check_result_roundtrip< tc_two_pointers, Cfg >( { &x, &y } );
+        tc_check_result_roundtrip< tc_three_pointers, Cfg >( { &x, &y, &z } );
+        tc_check_result_roundtrip< long double, Cfg >( 1.5L );
+}
+
+/// Throws from its destructor, so that an exception escapes after `co_return` stored the value.
+struct tc_throws_when_destroyed
+{
+        ~tc_throws_when_destroyed() noexcept( false )
+        {
+                throw std::runtime_error( "tc" );
+        }
+};
+
+template < typename Cfg >
+static task< int, Cfg > tc_returns_then_throws( task_ctx& )
+{
+        tc_throws_when_destroyed local;
+        co_return 42;
+}
+
+TEST_CASE_TEMPLATE(
+    "task - an exception after co_return stored the value delivers the error",
+    Cfg,
+    task_default_cfg,
+    _owning_cfg )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        std::vector< std::string > log;
+        op_slot                    slot;
+        slot.emplace_from( [&] {
+                    return tc_returns_then_throws< Cfg >( ctx ).connect(
+                        tc_destroying_recv{ &log, &slot } );
+            } )
+            .start();
+        ctx.core.run_once();
+        CHECK( log == std::vector< std::string >{ "error" } );
+        CHECK( slot.untouched() );
+        CHECK( mem.live == 0 );
+}
+
+/// Never finishes; an exception ends it, on any resumption but the first.
+template < typename Cfg >
+static task< void, Cfg > tc_endless( task_ctx&, ll_source< unit, set_value_t( int ) >& src )
+{
+        wa_counted local{ 1 };
+        for ( ;; ) {
+                int v = co_await src.schedule();
+                if ( v < 0 )
+                        throw std::runtime_error( "tc" );
+        }
+}
+
+TEST_CASE_TEMPLATE(
+    "task - an exception out of an endless body destroys its locals once",
+    Cfg,
+    task_default_cfg,
+    _owning_cfg )
+{
+        poison_mem                            mem;
+        task_ctx                              ctx{ mem };
+        ll_source< unit, set_value_t( int ) > src;
+        std::vector< std::string >            log;
+        op_slot                               slot;
+        wa_counted::alive = 0;
+
+        auto throws_on_second_value = [&]( auto recv ) {
+                slot.emplace_from( [&] {
+                            return tc_endless< Cfg >( ctx, src ).connect( recv );
+                    } )
+                    .start();
+                ctx.core.run_once();
+                CHECK( wa_counted::alive == 1 );
+                src.query_next()->set_value( 1 );
+                ctx.core.run_once();
+                CHECK( wa_counted::alive == 1 );
+                src.query_next()->set_value( -1 );
+                ctx.core.run_once();
+                CHECK( log == std::vector< std::string >{ "error" } );
+        };
+
+        SUBCASE( "the receiver destroys the operation" )
+        {
+                throws_on_second_value( tc_destroying_recv{ &log, &slot } );
+        }
+        SUBCASE( "the owner destroys the operation later" )
+        {
+                throws_on_second_value( js_log_recv{ &log } );
+                CHECK( wa_counted::alive == 0 );
+                slot.destroy();
+        }
+        CHECK( wa_counted::alive == 0 );
+        CHECK( slot.untouched() );
+        CHECK( mem.all_freed() );
+        CHECK( mem.freed_untouched() );
+}
+
+/// Hands the handle of the coroutine that awaits it to whoever resumes it.
+struct tc_handle_awaiter
+{
+        std::coroutine_handle<>* out;
+
+        [[nodiscard]] static bool await_ready() noexcept
+        {
+                return false;
+        }
+
+        void await_suspend( std::coroutine_handle<> h ) const noexcept
+        {
+                *out = h;
+        }
+
+        void await_resume() const noexcept
+        {
+        }
+};
+
+template < typename Cfg >
+static task< void, Cfg > tc_throws_when_resumed( task_ctx&, std::coroutine_handle<>& waiting )
+{
+        co_await tc_handle_awaiter{ &waiting };
+        throw std::runtime_error( "tc" );
+}
+
+TEST_CASE_TEMPLATE(
+    "task - an exception reaches the receiver also when an awaiter resumed the coroutine",
+    Cfg,
+    task_default_cfg,
+    _owning_cfg )
+{
+        poison_mem                 mem;
+        task_ctx                   ctx{ mem };
+        std::coroutine_handle<>    waiting;
+        std::vector< std::string > log;
+        op_slot                    slot;
+        slot.emplace_from( [&] {
+                    return tc_throws_when_resumed< Cfg >( ctx, waiting )
+                        .connect( tc_destroying_recv{ &log, &slot } );
+            } )
+            .start();
+        ctx.core.run_once();
+        CHECK( log.empty() );
+        REQUIRE( waiting );
+        CHECK_NOTHROW( waiting.resume() );
+        CHECK( log == std::vector< std::string >{ "error" } );
+        CHECK( slot.untouched() );
+        CHECK( mem.all_freed() );
+        CHECK( mem.freed_untouched() );
+}
+
+template < typename T, typename Cfg >
+static task< T, Cfg > tc_catches_after_return( task_ctx&, T first, T second, int& caught )
+{
+        try {
+                tc_throws_when_destroyed local;
+                co_return first;
+        }
+        catch ( std::runtime_error const& ) {
+                ++caught;
+        }
+        co_await ecor::suspend;
+        co_return second;
+}
+
+TEST_CASE_TEMPLATE(
+    "task - a body that catches an exception thrown after co_return carries on",
+    Cfg,
+    task_default_cfg,
+    _owning_cfg )
+{
+        nd_mem   mem;
+        task_ctx ctx{ mem };
+        int      caught = 0;
+        SUBCASE( "a result without a destructor" )
+        {
+                int  out = 0;
+                auto op  = tc_catches_after_return< int, Cfg >( ctx, 1, 2, caught )
+                               .connect( ss_int_recv{ &out } );
+                op.start();
+                ctx.core.run_once();  // the body catches, then suspends
+                CHECK( caught == 1 );
+                CHECK( out == 0 );
+                ctx.core.run_once();  // it returns the second value
+                CHECK( out == 2 );
+        }
+        SUBCASE( "a result with a destructor" )
+        {
+                wa_counted::alive = 0;
+                int delivered     = 0;
+                {
+                        auto op = tc_catches_after_return< wa_counted, Cfg >(
+                                      ctx, wa_counted{ 1 }, wa_counted{ 2 }, caught )
+                                      .connect( tc_counted_recv{ &delivered } );
+                        op.start();
+                        ctx.core.run_once();
+                        CHECK( caught == 1 );
+                        ctx.core.run_once();
+                        CHECK( delivered == 2 );
+                }
+                CHECK( wa_counted::alive == 0 );
+        }
+        CHECK( mem.live == 0 );
+}
+
+TEST_CASE_TEMPLATE(
+    "task - a stored value is destroyed with a frame destroyed before it is delivered",
+    Cfg,
+    task_default_cfg,
+    _owning_cfg )
+{
+        nd_mem   mem;
+        task_ctx ctx{ mem };
+        int      caught    = 0;
+        int      delivered = 0;
+        wa_counted::alive  = 0;
+        {
+                auto op = tc_catches_after_return< wa_counted, Cfg >(
+                              ctx, wa_counted{ 1 }, wa_counted{ 2 }, caught )
+                              .connect( tc_counted_recv{ &delivered } );
+                op.start();
+                ctx.core.run_once();  // the first value is stored, and the body suspends
+                CHECK( caught == 1 );
+                CHECK( wa_counted::alive == 3 );  // the stored value and the two parameters
+        }
+        CHECK( wa_counted::alive == 0 );
+        CHECK( delivered == -2 );
+        CHECK( mem.live == 0 );
+}
+
+/// Completes with 5 at once; its operation state records, when destroyed, whether its receiver's
+/// stop token is still the one it was started with.
+struct tc_token_checking_sender
+{
+        using sender_concept        = sender_t;
+        using completion_signatures = ecor::completion_signatures< set_value_t( int ) >;
+
+        bool* same;
+
+        template < receiver R >
+        struct op
+        {
+                using operation_state_concept = operation_state_t;
+
+                R                  r;
+                bool*              same;
+                inplace_stop_token started{};
+
+                void start() noexcept
+                {
+                        started = get_stop_token( ecor::get_env( r ) );
+                        r.set_value( 5 );
+                }
+
+                ~op()
+                {
+                        *same = get_stop_token( ecor::get_env( r ) ) == started;
+                }
+        };
+
+        template < receiver R >
+        op< R > connect( R r ) &&
+        {
+                return { std::move( r ), same };
+        }
+};
+
+template < typename Cfg >
+static task< int, Cfg > tc_returns_awaited( task_ctx&, bool& same )
+{
+        co_return co_await tc_token_checking_sender{ &same };
+}
+
+TEST_CASE_TEMPLATE(
+    "task - in co_return co_await, the awaited operation's destructor sees its environment",
+    Cfg,
+    task_default_cfg,
+    _owning_cfg )
+{
+        nd_mem   mem;
+        task_ctx ctx{ mem };
+        bool     same = false;
+        int      out  = 0;
+        auto     op   = tc_returns_awaited< Cfg >( ctx, same ).connect( ss_int_recv{ &out } );
+        op.start();
+        ctx.core.run_once();  // the sender completes inside start()
+        ctx.core.run_once();  // the body resumes and returns
+        CHECK( out == 5 );
+        CHECK( same );
+}
+
+/// A value-less sender whose operation state holds only its receiver, the smallest awaitable a
+/// task builds. It completes once `tc_later_fire()` is called.
+struct tc_later_sender
+{
+        using sender_concept        = sender_t;
+        using completion_signatures = ecor::completion_signatures< set_value_t() >;
+
+        static inline void* pending                   = nullptr;
+        static inline void ( *fire_pending )( void* ) = nullptr;
+
+        template < receiver R >
+        struct op
+        {
+                using operation_state_concept = operation_state_t;
+
+                R r;
+
+                void start() noexcept
+                {
+                        pending      = this;
+                        fire_pending = []( void* self ) {
+                                static_cast< op* >( self )->r.set_value();
+                        };
+                }
+        };
+
+        template < receiver R >
+        op< R > connect( R r ) &&
+        {
+                return { std::move( r ) };
+        }
+};
+
+static void tc_later_fire()
+{
+        auto* op = std::exchange( tc_later_sender::pending, nullptr );
+        REQUIRE( op );
+        tc_later_sender::fire_pending( op );
+}
+
+template < typename Cfg >
+static task< void, Cfg > tc_awaits_later( task_ctx&, bool& after )
+{
+        co_await tc_later_sender{};
+        after = true;
+}
+
+template < typename Cfg >
+using tc_core_t = _promise_core_of< Cfg, typename task< void, Cfg >::_error_completions >;
+
+template < typename Cfg, typename S >
+using tc_awaitable_t = _task_awaitable<
+    tc_core_t< Cfg >,
+    void,
+    connect_type< S, typename _task_awaitable_base< tc_core_t< Cfg >, void >::_receiver > >;
+
+TEST_CASE_TEMPLATE(
+    "task - the smallest awaitable is not trivially copyable, so it is built in place",
+    Cfg,
+    task_default_cfg,
+    _owning_cfg )
+{
+        // The receiver of its operation state points at it; a trivially copyable awaitable may be
+        // returned from await_transform through a temporary.
+        static_assert( !std::is_trivially_copyable_v< tc_awaitable_t< Cfg, tc_later_sender > > );
+        static_assert( !std::is_trivially_copyable_v< tc_awaitable_t< Cfg, _just_stopped > > );
+}
+
+TEST_CASE_TEMPLATE(
+    "task - the smallest awaitable is resumed through the object the frame holds",
+    Cfg,
+    task_default_cfg,
+    _owning_cfg )
+{
+        nd_mem   mem;
+        task_ctx ctx{ mem };
+        bool     after = false;
+
+        auto op = tc_awaits_later< Cfg >( ctx, after ).connect( _dummy_receiver{} );
+        op.start();
+        ctx.core.run_once();
+        CHECK_FALSE( after );
+        tc_later_fire();
+        ctx.core.run_once();
+        CHECK( after );
+}
+
+template < typename Cfg >
+static task< void, Cfg > tc_awaits_just( task_ctx&, bool& after )
+{
+        co_await ecor::just();
+        after = true;
+}
+
+template < typename Cfg >
+static task< void, Cfg > tc_awaits_just_stopped( task_ctx&, bool& after )
+{
+        co_await ecor::just_stopped();
+        after = true;
+}
+
+TEST_CASE_TEMPLATE(
+    "task - a value-less sender that completes inside start() reaches the task",
+    Cfg,
+    task_default_cfg,
+    _owning_cfg )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        std::vector< std::string > log;
+        bool                       after = false;
+
+        SUBCASE( "set_value() resumes it" )
+        {
+                auto op = tc_awaits_just< Cfg >( ctx, after ).connect( js_log_recv{ &log } );
+                op.start();
+                while ( ctx.core.run_once() ) {
+                }
+                CHECK( after );
+                CHECK( log == std::vector< std::string >{ "value" } );
+        }
+        SUBCASE( "set_stopped() ends it stopped" )
+        {
+                auto op =
+                    tc_awaits_just_stopped< Cfg >( ctx, after ).connect( js_log_recv{ &log } );
+                op.start();
+                while ( ctx.core.run_once() ) {
+                }
+                CHECK_FALSE( after );
+                CHECK( log == std::vector< std::string >{ "stopped" } );
         }
 }
 
@@ -6685,6 +7829,51 @@ TEST_CASE( "ll_source::broadcast calls each subscriber exactly once" )
         }
 }
 
+struct bc_stop_recv
+{
+        using receiver_concept = receiver_t;
+
+        int*               values;
+        int*               stops;
+        inplace_stop_token token{};
+
+        void set_value( int /*v*/ )
+        {
+                ++*values;
+        }
+
+        void set_stopped()
+        {
+                ++*stops;
+        }
+
+        [[nodiscard]] stop_token_env< inplace_stop_token > get_env() const noexcept
+        {
+                return { token };
+        }
+};
+
+TEST_CASE( "broadcast - a source that polls stop completes stopped entries stopped" )
+{
+        ll_source< unit, set_value_t( int ), set_stopped_t(), get_stopped_t() > src;
+        inplace_stop_source                                                     stop;
+        int  values = 0, stops = 0, seen = 0;
+        auto live    = src.schedule().connect( bc_stop_recv{ &values, &stops } );
+        auto stopped = src.schedule().connect( bc_stop_recv{ &values, &stops, stop.get_token() } );
+        live.start();
+        stopped.start();
+        stop.request_stop();
+
+        CHECK( broadcast( src, [&]( auto& e ) {
+                       ++seen;
+                       e.set_value( 1 );
+               } ) == 1 );
+        CHECK( seen == 1 );
+        CHECK( values == 1 );
+        CHECK( stops == 1 );
+        CHECK( src.empty() );
+}
+
 struct _check_error_receiver
 {
         using receiver_concept = ecor::receiver_t;
@@ -6843,8 +8032,7 @@ struct _convertible_cfg_receiver
 
 static ecor::task< void, task_cfg_convertible > task_error_convertible_f( task_ctx& )
 {
-        throw 42;  // triggers unhandled_exception() →
-                   // invoke_set_error(task_error::task_unhandled_exception)
+        throw 42;  // completes with set_error(task_error::task_unhandled_exception)
         co_return;
 }
 
@@ -9547,10 +10735,165 @@ TEST_CASE_TEMPLATE(
         CHECK( values == 1 );
 }
 
-TEST_CASE( "_bare_optional - trivially destructible exactly when its value type is" )
+/// Trivial to destroy, but not to construct.
+struct ms_initialized
 {
-        static_assert( std::is_trivially_destructible_v< _bare_optional< int > > );
-        static_assert( !std::is_trivially_destructible_v< _bare_optional< std::string > > );
+        int v = 7;
+};
+
+TEST_CASE( "_manual_slot - trivially destructible exactly when its value type is" )
+{
+        static_assert( std::is_trivially_destructible_v< _manual_slot< int > > );
+        static_assert( std::is_trivially_destructible_v< _manual_slot< ms_initialized > > );
+        static_assert( !std::is_trivially_destructible_v< _manual_slot< std::string > > );
+}
+
+TEST_CASE( "set_value_signature - one value, or none for void" )
+{
+        static_assert( std::same_as< set_value_signature< int >, set_value_t( int ) > );
+        static_assert(
+            std::same_as< set_value_signature< std::string >, set_value_t( std::string ) > );
+        static_assert( std::same_as< set_value_signature< void >, set_value_t() > );
+}
+
+template < typename T, typename... Args >
+concept ms_can_emplace =
+    requires( _manual_slot< T >& o, Args&&... args ) { o.emplace( (Args&&) args... ); };
+
+TEST_CASE( "_manual_slot - emplace() takes what constructs the value, and casts nothing" )
+{
+        static_assert( ms_can_emplace< int*, int* > );
+        static_assert( ms_can_emplace< int const*, int* > );
+        static_assert( !ms_can_emplace< int*, long > );
+        static_assert( !ms_can_emplace< int*, char* > );
+        static_assert( !ms_can_emplace< int*, int const* > );
+        static_assert( ms_can_emplace< std::string, char const* > );
+        static_assert( !ms_can_emplace< std::string, int* > );
+        // A reference binds, but not to a temporary made by a conversion.
+        static_assert( ms_can_emplace< std::string&, std::string& > );
+        static_assert( ms_can_emplace< std::string const&, std::string > );
+        static_assert( !ms_can_emplace< std::string&, std::string const& > );
+        static_assert( !ms_can_emplace< std::string const&, char const* > );
+}
+
+/// Counts its destructions.
+struct ms_counted
+{
+        int* destroyed;
+
+        ~ms_counted()
+        {
+                ++*destroyed;
+        }
+};
+
+TEST_CASE( "_manual_slot - destroys what it holds once" )
+{
+        SUBCASE( "reset() destroys the value once" )
+        {
+                int                        destroyed = 0;
+                _manual_slot< ms_counted > o;
+                o.emplace( &destroyed );
+                o.reset();
+                CHECK( destroyed == 1 );
+                o.reset();
+                CHECK( destroyed == 1 );
+        }
+        SUBCASE( "the destructor destroys a value it holds" )
+        {
+                int destroyed = 0;
+                {
+                        _manual_slot< ms_counted > o;
+                        o.emplace( &destroyed );
+                        CHECK( ( *o ).destroyed == &destroyed );
+                }
+                CHECK( destroyed == 1 );
+        }
+}
+
+/// Trivial to construct and destroy, but cannot be moved, as an operation state.
+struct ms_immovable
+{
+        int v;
+
+        ms_immovable() = default;
+        explicit ms_immovable( int x )
+          : v( x )
+        {
+        }
+        ms_immovable( ms_immovable&& )            = delete;
+        ms_immovable& operator=( ms_immovable&& ) = delete;
+};
+
+TEST_CASE( "_manual_slot - a trivial type that can be assigned has no flag" )
+{
+        static_assert( sizeof( _manual_slot< int > ) == sizeof( int ) );
+        static_assert( sizeof( _manual_slot< char > ) == sizeof( char ) );
+
+        _manual_slot< int > o;
+        CHECK( o.emplace( 1 ) == 1 );
+        CHECK( *o == 1 );
+        o.reset();
+        CHECK( o.emplace( 2 ) == 2 );
+        CHECK( *o.operator->() == 2 );
+
+        _manual_slot< ms_immovable > im;
+        im.emplace( 3 );
+        CHECK( im->v == 3 );
+}
+
+/// Its constructor accepts anything, but compiles only for an `int`.
+struct ms_forwarding
+{
+        int v;
+
+        template < typename... Args >
+        explicit ms_forwarding( Args&&... args )
+          : v{ (Args&&) args... }
+        {
+        }
+        ms_forwarding( ms_forwarding const& )            = delete;
+        ms_forwarding& operator=( ms_forwarding const& ) = delete;
+};
+
+TEST_CASE( "_call_result - builds what the call returns, whatever its constructors" )
+{
+        int                                           calls = 0;
+        std::optional< _call_result< ms_immovable > > im;
+        im.emplace( [&] {
+                ++calls;
+                return ms_immovable{ 4 };
+        } );
+        CHECK( im->value.v == 4 );
+        CHECK( calls == 1 );
+
+        std::optional< _call_result< ms_forwarding > > fw;
+        fw.emplace( [&] {
+                return ms_forwarding( 5 );
+        } );
+        CHECK( fw->value.v == 5 );
+}
+
+/// Resets, in its destructor, the slot that holds it.
+struct ms_resets_owner
+{
+        _manual_slot< ms_resets_owner >* owner;
+        int*                             destroyed;
+
+        ~ms_resets_owner()
+        {
+                if ( ++*destroyed == 1 )
+                        owner->reset();
+        }
+};
+
+TEST_CASE( "_manual_slot - is empty when the value's destructor runs" )
+{
+        int                             destroyed = 0;
+        _manual_slot< ms_resets_owner > o;
+        o.emplace( &o, &destroyed );
+        o.reset();
+        CHECK( destroyed == 1 );
 }
 
 namespace
@@ -11115,10 +12458,9 @@ TEST_CASE( "task_holder - basic operations" )
 
         SUBCASE( "restarts after unhandled exception" )
         {
-                // When the task throws, promise_type::unhandled_exception() calls
-                // invoke_set_error(task_error::task_unhandled_exception), which reaches
-                // _recv::set_error and reschedules the holder — verifying that an exception
-                // is treated as an error and the holder restarts transparently.
+                // A task that throws completes with task_error::task_unhandled_exception, which
+                // reaches _recv::set_error and reschedules the holder — verifying that an
+                // exception is treated as an error and the holder restarts transparently.
                 nd_mem                           mem;
                 task_ctx                         ctx{ mem };
                 ll_source< unit, set_value_t() > trig;
@@ -12627,6 +13969,72 @@ TEST_CASE( "just - multiple values delivered to set_value" )
         op.start();
         CHECK_EQ( ri, 7 );
         CHECK_EQ( doctest::Approx( 3.14f ), rf );
+}
+
+struct jc_recv
+{
+        using receiver_concept = receiver_t;
+        std::vector< std::string >* log;
+        void                        set_value( std::string s, int i ) noexcept
+        {
+                log->push_back( "value " + s + " " + std::to_string( i ) );
+        }
+        void set_error( std::string e ) noexcept
+        {
+                log->push_back( "error " + e );
+        }
+        void set_stopped() noexcept
+        {
+        }
+};
+
+TEST_CASE( "just - an lvalue sender connects again with copies of its values" )
+{
+        std::vector< std::string > log;
+        auto const                 s  = ecor::just( std::string( "ab" ), 3 );
+        auto                       o1 = s.connect( jc_recv{ &log } );
+        auto                       o2 = ecor::connect( s, jc_recv{ &log } );
+        o1.start();
+        o2.start();
+        CHECK_EQ( log, std::vector< std::string >{ "value ab 3", "value ab 3" } );
+        CHECK_EQ( std::get< 0 >( s._vals ), "ab" );
+}
+
+TEST_CASE( "just_error - an lvalue sender connects again with a copy of its error" )
+{
+        std::vector< std::string > log;
+        auto const                 s  = ecor::just_error( std::string( "e" ) );
+        auto                       o1 = s.connect( jc_recv{ &log } );
+        auto                       o2 = ecor::connect( s, jc_recv{ &log } );
+        o1.start();
+        o2.start();
+        CHECK_EQ( log, std::vector< std::string >{ "error e", "error e" } );
+        CHECK_EQ( s.err, "e" );
+}
+
+struct jc_ptr_recv
+{
+        using receiver_concept = receiver_t;
+        void set_value( std::unique_ptr< int > ) noexcept
+        {
+        }
+        void set_error( std::unique_ptr< int > ) noexcept
+        {
+        }
+        void set_stopped() noexcept
+        {
+        }
+};
+
+TEST_CASE( "just - a move-only value connects only from an rvalue" )
+{
+        using vs = _just_value< std::unique_ptr< int > >;
+        using es = _just_error< std::unique_ptr< int > >;
+        static_assert( _connectable< vs, jc_ptr_recv > );
+        static_assert( !_connectable< vs const&, jc_ptr_recv > );
+        static_assert( _connectable< es, jc_ptr_recv > );
+        static_assert( !_connectable< es const&, jc_ptr_recv > );
+        static_assert( _connectable< _just_value< int > const&, wa_recv > );
 }
 
 static task< int > just_co_await_task( task_ctx& )

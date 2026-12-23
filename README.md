@@ -112,6 +112,10 @@ ecor::task<int> compute_value(ecor::task_ctx& ctx)
 }
 ```
 
+The value type must be `void`, a reference, or a nothrow move constructible type without `const` or
+`volatile`: the task keeps the result until its coroutine has finished, and then moves it to the
+receiver.
+
 ### The Context Argument
 
 Every task coroutine **must** take a value satisfying `ecor::task_context` as its **first
@@ -1060,6 +1064,21 @@ ecor::task<void> serve(ecor::task_ctx& ctx, closed_events& closed) {
 > It holds nothing beyond the wrapped sender and its receiver, and registers no stop callback.
 > The wrapped sender can still complete stopped by itself.
 
+### just_stopped - End a Task Stopped
+
+`co_await ecor::just_stopped()` ends the task stopped: it completes `set_stopped()` as soon as it
+starts, whatever the receiver's stop token says.
+
+```cpp
+ecor::task<void> run_unless(ecor::task_ctx& ctx, bool cancelled) {
+    if (cancelled)
+        co_await ecor::just_stopped();
+}
+```
+
+> `ecor::wait_until_stopped` is different: it waits for a stop request and then completes with a
+> value.
+
 ## Custom Senders
 
 Writing a sender from scratch requires a `sender` struct, an op-state struct, and a `connect`
@@ -1073,6 +1092,7 @@ third-party callbacks) into the sender/receiver model.
 ```cpp
 struct async_c_ctx { /*...*/ };
 
+// Returns a negative error code when it fails to start, and then never calls `callback`.
 int some_async_c_api(
     struct async_c_ctx* ctx,
     void (*callback)(int result, void* user_data),
@@ -1112,6 +1132,19 @@ using some_async_sender = ecor::sender_from<some_async_payload>;
 ecor::task<void> use_async_api(ecor::task_ctx& ctx, async_c_ctx& c_ctx) {
     co_await (some_async_sender{ { .c_ctx = &c_ctx } } | ecor::sink_err);
 }
+```
+
+### Helpers for hand-written senders
+
+`ecor::set_value_signature<T>` is `set_value_t(T)`, or `set_value_t()` when `T` is `void`, for
+a sender whose value comes from a type parameter.
+
+```cpp
+template <typename T>
+struct forwarded_value {
+    using completion_signatures =
+        ecor::completion_signatures<ecor::set_value_signature<T>, ecor::set_stopped_t()>;
+};
 ```
 
 
@@ -1247,8 +1280,9 @@ void run_with_custom_cfg(my_ctx_type& ctx) {
 
 A configuration that sets `promise_owns_operations` lets the task's promise own the operation
 state of each `co_await`, and build the task's entry on the scheduler's ready list only when the
-task starts. The awaitable and the promise then need no destructor, so every `co_await` and every
-coroutine compile to less code, for three more pointers of RAM per coroutine frame.
+task starts. The awaitable then needs no destructor, and the promise needs one only for the
+task's value, so every `co_await` and every coroutine compile to less code, for three more pointers
+of RAM per coroutine frame.
 
 ```cpp
 struct small_cfg : ecor::task_default_cfg {
@@ -1295,25 +1329,6 @@ ecor::ll_source<ecor::unit, ecor::set_value_t(int)> readings;
 ecor::task<int, shared_cfg> next_reading(ecor::task_ctx& ctx)
 {
     co_return co_await readings.schedule();
-}
-```
-
-### Sharing `co_return` code across coroutines — `shared_return_value`
-
-`co_return v` in a non-void task hands `v` to the task's receiver, and that code is inlined at
-every `co_return`. With `shared_return_value` set, it is one out-of-line function per task type,
-shared by every coroutine of that type: on generated programs of 100 to 1000 coroutines, 0.2% to
-0.3% less flash without LTO and 0.3% to 1.1% with it. A task type with a single coroutine costs a
-few bytes more.
-
-```cpp
-struct shared_return_cfg : ecor::task_default_cfg {
-    static constexpr bool shared_return_value = true;
-};
-
-ecor::task<int, shared_return_cfg> answer(ecor::task_ctx& ctx)
-{
-    co_return 42;
 }
 ```
 
@@ -1369,7 +1384,8 @@ When the last `async_ptr` is dropped, the arena:
 1. Enqueues the object for destruction,
 2. Calls `ecor::async_destroy(ctx, obj)` which must return a sender,
 3. Connects and starts that sender,
-4. On completion, calls `~T()` and frees the control block memory.
+4. On the first `run_once()` tick after it completes, calls `~T()` and frees the control block
+   memory.
 
 ### The `async_destroy` CPO
 
@@ -1425,9 +1441,10 @@ ecor::task<void> shutdown(ecor::task_ctx& ctx, ecor::async_arena<ecor::task_ctx,
   happen on the same thread.
 - **Single allocation per object** — control block and `T` are allocated together
   (make_shared style).
-- **Two-phase cleanup** — the destroy sender's operation state is freed on a separate
-  `run_once()` tick after completion, preventing use-after-free of the op_state during
-  stack unwinding.
+- **Two-phase cleanup** — the object is destroyed, and the destroy sender's operation state
+  freed, on a separate `run_once()` tick after that sender completes. `T` may own the source
+  that completes its destroy sender, as `widget` above does, so `~T()` must not run inside that
+  completion.
 - **Frees in any order** — an object goes when its last pointer does, so the memory resource must
   take blocks back in any order: a `circular_buffer_memory` serves, a `fifo_buffer_memory` does
   not.
@@ -2052,18 +2069,18 @@ call with `set_stopped()`.
 
 ## Assert customization
 
-By default, ecor uses `assert` for internal checks. You can customize this by defining
-`ECOR_ASSERT` before including the header:
+By default ecor's internal checks compile to nothing. Define `ECOR_ASSERT` before including
+the header to check them your way:
 
 ```cpp
 #define ECOR_ASSERT(expr) my_custom_assert(expr)
 #include <ecor/ecor.hpp>
 ```
 
-Or use default `assert` by defining `ECOR_USE_DEFAULT_ASSERT`:
+Or check them with the standard `assert` by defining `ECOR_DEFAULT_ASSERT`:
 
 ```cpp
-#define ECOR_USE_DEFAULT_ASSERT
+#define ECOR_DEFAULT_ASSERT
 #include <ecor/ecor.hpp>
 ```
 

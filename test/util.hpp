@@ -78,6 +78,68 @@ struct nd_mem
         }
 };
 
+/// Memory that never reuses a block: a freed block is filled with `marker` and kept, so a write
+/// into a destroyed coroutine frame shows in `freed_untouched()`.
+struct poison_mem
+{
+        static constexpr unsigned char marker = 0xA5;
+
+        struct block
+        {
+                unsigned char* p;
+                std::size_t    n;
+                std::size_t    align;
+                bool           freed;
+        };
+
+        std::vector< block > blocks;
+
+        poison_mem() = default;
+
+        poison_mem( poison_mem const& )            = delete;
+        poison_mem& operator=( poison_mem const& ) = delete;
+
+        ~poison_mem()
+        {
+                for ( auto& b : blocks )
+                        ::operator delete( b.p, std::align_val_t( b.align ) );
+        }
+
+        void* allocate( std::size_t bytes, std::size_t align )
+        {
+                auto* p = static_cast< unsigned char* >(
+                    ::operator new( bytes, std::align_val_t( align ) ) );
+                blocks.push_back( { p, bytes, align, false } );
+                return p;
+        }
+
+        void deallocate( void* p, std::size_t /*bytes*/, std::size_t /*align*/ )
+        {
+                for ( auto& b : blocks ) {
+                        if ( b.p != p )
+                                continue;
+                        b.freed = true;
+                        std::memset( b.p, marker, b.n );
+                }
+        }
+
+        [[nodiscard]] bool all_freed() const
+        {
+                return std::ranges::all_of( blocks, []( block const& b ) {
+                        return b.freed;
+                } );
+        }
+
+        [[nodiscard]] bool freed_untouched() const
+        {
+                return std::ranges::all_of( blocks, []( block const& b ) {
+                        return !b.freed || std::all_of( b.p, b.p + b.n, []( unsigned char c ) {
+                                return c == marker;
+                        } );
+                } );
+        }
+};
+
 /// Storage for one operation state that its own receiver destroys from inside a
 /// completion. `destroy()` ends the operation state's lifetime and fills the storage with
 /// `marker`. The storage stays readable, so a later write into the destroyed object shows

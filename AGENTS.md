@@ -24,8 +24,10 @@ confirmation before proceeding.
 
 Agree on the public-facing name and usage syntax **before** writing any code.
 
-- Prefer global `inline` variables (like `wait_until_stopped`, `suspend`) — the user writes
-  `co_await ecor::foo`, not `co_await ecor::foo{}` or `co_await ecor::foo()`.
+- A feature P2300 (`std::execution`) also defines takes its name and call syntax from P2300,
+  even where that means parentheses: `co_await ecor::just_stopped();`.
+- For anything else, prefer global `inline` variables (like `wait_until_stopped`, `suspend`) —
+  the user writes `co_await ecor::foo`, not `co_await ecor::foo{}` or `co_await ecor::foo()`.
 - Propose 5–10 alternatives grouped by semantics. Include the `ecor::` prefix in examples so the
   user sees the actual call site.
 - Wait for an explicit choice. Do not proceed to design until the name is confirmed.
@@ -68,7 +70,11 @@ file scope, not inside `TEST_CASE`). For each test in the plan:
 2. Define any required receiver types as named `struct`s at file scope (before the `TEST_CASE`).
 3. Drive the event loop with explicit `ctx.core.run_once()` calls — do not use `run_until` loops for
    `suspend`-style tests where the number of steps is deterministic.
-4. After all new `TEST_CASE` blocks, run `cmake --build --preset debug` then `ctest --preset debug`.
+4. Every new sender, adaptor or operation state gets a test whose receiver destroys the operation
+   state inside each completion it can deliver: `op_slot` with `self_destroying_recv` from
+   `test/util.hpp`, and `poison_mem` as the memory resource where a coroutine frame is involved.
+   A receiver may do that under P2300, so nothing may touch the operation after completing it.
+5. After all new `TEST_CASE` blocks, run `cmake --build --preset debug` then `ctest --preset debug`.
    All tests must pass before marking the task done.
 
 ### Step 5 — Update the README
@@ -87,6 +93,17 @@ Add a short section (or subsection) to the main `README.md` documenting the new 
 After a successful feature implementation, add to this file only a pitfall that a later change
 would run into and that the code it touches does not show. Design decisions, rejected
 alternatives and measurements go in `doc/plans/` and the code-size skill.
+
+## Pitfalls
+
+- **A returned awaitable may be built in a temporary and copied into the frame** when its copy and
+  move constructors and its destructor are all trivial ([class.temporary]/3). A receiver built in
+  the awaitable's constructor that points at the awaitable is then left pointing at the temporary.
+  The task awaitables declare a copy constructor they never define, which is not trivial, so they
+  are built in place; a new awaitable whose receiver points at it needs the same.
+- **`op_slot` does not see writes into a destroyed coroutine frame**, which lives on the heap.
+  Test a task whose receiver destroys its operation over `poison_mem` from `test/util.hpp`,
+  which keeps freed blocks filled with a marker.
 
 ## Source comments
 

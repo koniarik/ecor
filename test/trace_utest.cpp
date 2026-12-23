@@ -376,8 +376,8 @@ TEST_CASE( "trace - A1 int task value completion" )
 
         CHECK( out == 7 );
 
-        // Subsequence: alloc → promise_construct → op_start → resume → return_v(7) → set_value(7)
-        //              → final_suspend → dealloc
+        // Subsequence: alloc → promise_construct → op_start → resume → return_v(7) → final_suspend
+        //              → set_value(7) → dealloc
         CHECK( contains_in_order(
             log,
             { ev::alloc,
@@ -385,8 +385,8 @@ TEST_CASE( "trace - A1 int task value completion" )
               ev::op_start,
               ev::resume,
               ev::return_v,
-              ev::set_value,
               ev::final_suspend,
+              ev::set_value,
               ev::dealloc } ) );
 
         // Exact counts
@@ -458,8 +458,8 @@ TEST_CASE( "trace - A2 void task completion" )
               ev::op_start,
               ev::resume,
               ev::return_void,
-              ev::set_value,
               ev::final_suspend,
+              ev::set_value,
               ev::dealloc } ) );
 
         // Exact counts
@@ -504,8 +504,8 @@ TEST_CASE( "trace - A3 throwing task unhandled exception and set_error" )
               ev::op_start,
               ev::resume,
               ev::unhandled_exception,
-              ev::set_error,
               ev::final_suspend,
+              ev::set_error,
               ev::dealloc } ) );
 
         // set_error carries task_unhandled_exception
@@ -594,8 +594,8 @@ TEST_CASE( "trace - B1 await child value" )
               ev::resume,
               ev::await_resume,
               ev::return_v,
-              ev::set_value,
-              ev::final_suspend } ) );
+              ev::final_suspend,
+              ev::set_value } ) );
 
         // await_suspend.who == await_set_value.who == await_resume.who (same awaiter)
         auto asui = idx_of( log, ev::await_suspend );
