@@ -971,6 +971,27 @@ ecor::task<void> first_press(ecor::task_ctx& ctx, button_events& left, button_ev
 > `query_next()` reaches it or its driver calls `drain_stopped()`, so `when_any` completes once
 > the drivers of the other sources have polled.
 
+### when_all - Wait for Every Sender
+
+`ecor::when_all(a, b, ...)` starts every sender and completes with all their values, in
+operand order, once every one has completed with a value. The first error or stop asks the
+others to stop, and once all of them have finished, the error is delivered, or `set_stopped()`;
+an error wins over an earlier stop. Each sender completes with at most one kind of value.
+
+```cpp
+using sensor_reads = ecor::ll_source<
+    ecor::unit, ecor::set_value_t(int), ecor::set_stopped_t(), ecor::get_stopped_t()>;
+
+ecor::task<void> read_both(ecor::task_ctx& ctx, sensor_reads& temperature, sensor_reads& pressure) {
+    auto [t, p] = co_await ecor::when_all(temperature.schedule(), pressure.schedule());
+    (void) t;
+    (void) p;
+}
+```
+
+> A stop requested by the receiver reaches every sender. When every sender still completes with
+> a value, those values are delivered, as P2300 specifies.
+
 ### as_variant - Handle Multiple Completions
 
 If a sender has multiple `set_value` signatures, `as_variant` converts them into a single
@@ -1037,6 +1058,39 @@ ecor::task<void> example(ecor::task_ctx& ctx) {
 
 If the callable returns `void`, the output sender emits `set_value_t()`.
 
+### let_value, let_error, let_stopped - Continue with Another Sender
+
+`ecor::let_value(f)` runs `f` on the value of the sender before it and continues with the
+sender `f` returns; `let_error` does the same for an error and `let_stopped` for a stop. The
+other completions pass through. `f` gets lvalues of copies of the arguments, which stay alive
+until the returned sender has completed. Both `s | ecor::let_value(f)` and
+`ecor::let_value(s, f)` work.
+
+```cpp
+struct header { int length; };
+
+using header_reads = ecor::ll_source<ecor::unit, ecor::set_value_t(header)>;
+using body_reads   = ecor::ll_source<ecor::unit, ecor::set_value_t(int)>;
+
+ecor::task<void> read_message(ecor::task_ctx& ctx, header_reads& headers, body_reads& bodies) {
+    int body = co_await (headers.schedule() | ecor::let_value([&](header& h) {
+        return bodies.schedule() | ecor::then([&h](int b) { return b + h.length; });
+    }));
+    (void) body;
+}
+```
+
+> No stop callback and no stop source: the sender before and the returned one both see the
+> receiver's stop token. The two share one storage, so the operation takes the larger of them.
+
+> When a stop was requested, the sender `let_stopped` continues with sees it as requested from
+> the start. Wrap that sender in `ecor::unstoppable` if it has to run to its end.
+
+> Copying the arguments, calling `f` and connecting the sender it returns must not throw. P2300
+> turns such an exception into an `exception_ptr` error; ecor lets it escape into the code that
+> completed the sender before, and the awaiting task never resumes. If the sender before is
+> itself a task, the program terminates.
+
 ### unstoppable - Run to Completion Whatever Stop Is Requested
 
 `unstoppable` hands the sender it wraps a stop token that can never be stopped, as P2300's
@@ -1064,14 +1118,22 @@ ecor::task<void> serve(ecor::task_ctx& ctx, closed_events& closed) {
 > It holds nothing beyond the wrapped sender and its receiver, and registers no stop callback.
 > The wrapped sender can still complete stopped by itself.
 
-### just_stopped - End a Task Stopped
+### stopped_as_optional and just_stopped - Handle a Stop Inside a Task
 
-`co_await ecor::just_stopped()` ends the task stopped: it completes `set_stopped()` as soon as it
-starts, whatever the receiver's stop token says.
+`stopped_as_optional` turns the one value `T` of a sender into `std::optional<T>` and its stop
+into an empty optional, so a task can tidy up after a stop. `co_await ecor::just_stopped()` then
+ends the task stopped: it completes `set_stopped()` as soon as it starts. Errors pass through.
 
 ```cpp
-ecor::task<void> run_unless(ecor::task_ctx& ctx, bool cancelled) {
-    if (cancelled)
+using replies = ecor::ll_source<
+    ecor::unit, ecor::set_value_t(int), ecor::set_stopped_t(), ecor::get_stopped_t()>;
+
+void close_session() {}
+
+ecor::task<void> ask(ecor::task_ctx& ctx, replies& reply) {
+    std::optional<int> r = co_await (reply.schedule() | ecor::stopped_as_optional);
+    close_session();
+    if (!r)
         co_await ecor::just_stopped();
 }
 ```

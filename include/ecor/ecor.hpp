@@ -273,6 +273,24 @@ using _unique_into_t = typename _unique_into_impl< L, _type_list<>, Ts... >::typ
 template < typename... Tuples >
 using _tuple_cat_t = decltype( std::tuple_cat( std::declval< Tuples >()... ) );
 
+template < typename F, typename Tuple, typename Is >
+struct _apply_result;
+
+template < typename F, typename Tuple, std::size_t... I >
+struct _apply_result< F, Tuple, std::index_sequence< I... > >
+{
+        using type =
+            std::invoke_result_t< F, decltype( std::get< I >( std::declval< Tuple >() ) )... >;
+};
+
+/// What `std::apply` returns for a callable `F` and a `Tuple`, whose elements get the value
+/// category of the tuple.
+template < typename F, typename Tuple >
+using _apply_result_t = typename _apply_result<
+    F,
+    Tuple,
+    std::make_index_sequence< std::tuple_size_v< std::remove_cvref_t< Tuple > > > >::type;
+
 /// The smallest unsigned integer type that holds `Max`.
 template < std::uint64_t Max >
 using _uint_for_t = std::conditional_t<
@@ -461,12 +479,12 @@ struct _is_signature< set_stopped_t() > : std::true_type
 template < typename T >
 concept signature = _is_signature< T >::value;
 
-/// True for a `set_value_t` signature.
-template < typename Sig >
-inline constexpr bool _is_value_sig = false;
+/// True when `Sig` is `Tag( A... )`, whatever its arguments.
+template < typename Tag, typename Sig >
+inline constexpr bool _is_sig_of = false;
 
-template < typename... A >
-inline constexpr bool _is_value_sig< set_value_t( A... ) > = true;
+template < typename Tag, typename... A >
+inline constexpr bool _is_sig_of< Tag, Tag( A... ) > = true;
 
 /// `completion_signatures< set_value_t( A... ) >` for `std::tuple< A... >`.
 template < typename Tuple >
@@ -1380,6 +1398,37 @@ concept receiver =
     } && std::move_constructible< std::remove_cvref_t< T > > &&
     std::constructible_from< std::remove_cvref_t< T >, T >;
 
+/// A receiver that forwards everything to the receiver at `_r`, which must outlive it.
+template < typename R >
+struct _receiver_ref
+{
+        using receiver_concept = receiver_t;
+
+        R* _r;
+
+        template < typename... A >
+        void set_value( A&&... a )
+        {
+                _r->set_value( (A&&) a... );
+        }
+
+        template < typename E >
+        void set_error( E&& e )
+        {
+                _r->set_error( (E&&) e );
+        }
+
+        void set_stopped()
+        {
+                _r->set_stopped();
+        }
+
+        [[nodiscard]] env_type< R > get_env() const noexcept
+        {
+                return ecor::get_env( *_r );
+        }
+};
+
 template < typename S, typename R >
 concept _connectable = sender< S > && receiver< R > && requires( S&& s, R r ) {
         { ( (S&&) s ).connect( std::move( r ) ) };
@@ -1700,11 +1749,7 @@ struct _sig_generator_t
 };
 
 template < typename Sigs >
-using _filter_values_as_variant_tuple_t =
-    typename _filter_map_tag< std::variant<>, set_value_t, Sigs, std::tuple >::type;
-
-template < typename Sigs >
-using _filter_erros_as_variant_t =
+using _filter_errors_as_variant_t =
     typename _filter_map_tag< std::variant<>, set_error_t, Sigs, _type_identity_t >::type;
 
 template < typename Sigs >
@@ -1713,6 +1758,28 @@ using _filter_values_of_t = typename _filter_map_tag<
     set_value_t,
     Sigs,
     _sig_generator_t< set_value_t >::type >::type;
+
+template < typename ValueSigs >
+struct _value_completion_impl;
+
+template < typename... Sigs >
+struct _value_completion_impl< completion_signatures< Sigs... > >
+{
+        static constexpr std::size_t count = sizeof...( Sigs );
+        using values_tuple                 = std::tuple<>;
+};
+
+template < typename... Args >
+struct _value_completion_impl< completion_signatures< set_value_t( Args... ) > >
+{
+        static constexpr std::size_t count = 1;
+        using values_tuple                 = std::tuple< Args... >;
+};
+
+/// The value completions in `Sigs`: `count` says how many there are, `values_tuple` is a tuple of
+/// the only one's arguments. It is empty unless `count` is 1.
+template < typename Sigs >
+using _value_completion = _value_completion_impl< _filter_values_of_t< Sigs > >;
 
 template < typename Sigs >
 using _filter_errors_of_t = typename _filter_map_tag<
@@ -1858,6 +1925,31 @@ struct _sigs_concat_impl< completion_signatures< S1... >, completion_signatures<
 /// all signatures from the input lists.
 template < typename... Sigs >
 using _sigs_concat_t = typename _sigs_concat_impl< completion_signatures<>, Sigs... >::type;
+
+template < typename Tag, typename Sigs >
+struct _filter_out;
+
+template < typename Tag, typename... S >
+struct _filter_out< Tag, completion_signatures< S... > >
+{
+        using type = _sigs_concat_t< std::conditional_t<
+            _is_sig_of< Tag, S >,
+            completion_signatures<>,
+            completion_signatures< S > >... >;
+};
+
+/// `Sigs` without the completions of `Tag`, the others in their order.
+template < typename Tag, typename Sigs >
+using _filter_out_t = typename _filter_out< Tag, Sigs >::type;
+
+/// The decayed arguments of each completion of `Tag` in `Sigs`, as
+/// `_type_list< std::tuple< A... >... >` without duplicates.
+template < typename Tag, typename Sigs >
+using _decayed_args_of_t = typename _filter_map_tag<
+    _type_list<>,
+    Tag,
+    _sigs_merge_t< _decay_sigs_t< Sigs > >,
+    std::tuple >::type;
 
 /// ------------------------------------------------------------------------------
 
@@ -4043,32 +4135,22 @@ struct _awaitable_expected< void >
         }
 };
 
-/// Helper to extract the value type from the completion signatures of a sender, for use in the
-/// awaitable implementation. This is used to determine the type that the awaitable will return when
-/// co_awaited.
-template < typename T >
-struct _awaitable_extract_type;
-
-template < typename... U >
-struct _awaitable_extract_type< std::variant< std::tuple< U... > > >
+/// The type `co_await` returns for a sender that completes with the values in `Tuple`: `void` for
+/// none, the type of a single one, and the tuple itself for more.
+template < typename Tuple >
+struct _awaitable_extract_type
 {
-        using type = std::tuple< U... >;
+        using type = Tuple;
 };
 
 template < typename U >
-struct _awaitable_extract_type< std::variant< std::tuple< U > > >
+struct _awaitable_extract_type< std::tuple< U > >
 {
         using type = U;
 };
 
 template <>
-struct _awaitable_extract_type< std::variant< std::tuple<> > >
-{
-        using type = void;
-};
-
-template <>
-struct _awaitable_extract_type< std::variant<> >
+struct _awaitable_extract_type< std::tuple<> >
 {
         using type = void;
 };
@@ -4497,11 +4579,12 @@ struct _promise_type
                         static_assert(
                             _sig_is_underset_of< errs, typename Task::_error_completions >,
                             "Error signatures are not compatible" );
-                        using vals = _filter_values_as_variant_tuple_t< compls >;
+                        using vals = _value_completion< compls >;
                         static_assert(
-                            std::variant_size_v< vals > <= 1,
+                            vals::count <= 1,
                             "Sender used in co_await must only complete with a single set_value signature" );
-                        using value_type = typename _awaitable_extract_type< vals >::type;
+                        using value_type =
+                            typename _awaitable_extract_type< typename vals::values_tuple >::type;
                         using recv_t =
                             typename _task_awaitable_base< _base, value_type >::_receiver;
                         using op_t = connect_type< T, recv_t >;
@@ -4808,18 +4891,18 @@ private:
 
 /// `Count` holds the number of operands plus one.
 template < typename Count >
-struct _when_any_core
+struct _when_core
 {
-        using finish_fn = void ( * )( _when_any_core&, bool destroy ) noexcept;
+        using finish_fn = void ( * )( _when_core&, bool destroy ) noexcept;
 
-        explicit _when_any_core( Count pending ) noexcept
+        explicit _when_core( Count pending ) noexcept
           : _pending( pending )
         {
         }
 
         /// Arrives after the stop request, so that no completion inside it is the last one,
         /// which may destroy this object.
-        ECOR_NOINLINE void _won( finish_fn finish ) noexcept
+        ECOR_NOINLINE void _finish_with( finish_fn finish ) noexcept
         {
                 _finish = finish;
                 _stop.request_stop();
@@ -4847,9 +4930,9 @@ struct _when_any_core
 };
 
 template < typename Count >
-struct _when_any_on_stop
+struct _when_on_stop
 {
-        _when_any_core< Count >* _op;
+        _when_core< Count >* _op;
 
         void operator()() noexcept
         {
@@ -4901,7 +4984,7 @@ struct _when_any_slot< set_stopped_t() >
 };
 
 template < typename Env >
-struct _when_any_env
+struct _when_env
 {
         inplace_stop_token         _token;
         ECOR_NO_UNIQUE_ADDRESS Env _env;
@@ -4925,7 +5008,7 @@ template < typename R, typename Sigs, typename Count >
 struct _when_any_op_base;
 
 template < typename R, typename... Sigs, typename Count >
-struct _when_any_op_base< R, completion_signatures< Sigs... >, Count > : _when_any_core< Count >
+struct _when_any_op_base< R, completion_signatures< Sigs... >, Count > : _when_core< Count >
 {
         template < typename Sig >
         using _stored_t = typename _when_any_slot< Sig >::type;
@@ -4940,8 +5023,7 @@ struct _when_any_op_base< R, completion_signatures< Sigs... >, Count > : _when_a
         static constexpr std::size_t _result_align =
             std::max( { alignof( _stored_t< Sigs > )... } );
 
-        using _callback_t =
-            typename _rtoken_t::template callback_type< _when_any_on_stop< Count > >;
+        using _callback_t = typename _rtoken_t::template callback_type< _when_on_stop< Count > >;
 
         struct _r
         {
@@ -4967,7 +5049,7 @@ struct _when_any_op_base< R, completion_signatures< Sigs... >, Count > : _when_a
                         _op->template _complete< set_stopped_t() >();
                 }
 
-                [[nodiscard]] _when_any_env< _env_t > get_env() const noexcept
+                [[nodiscard]] _when_env< _env_t > get_env() const noexcept
                 {
                         return { _op->_stop.get_token(), ecor::get_env( _op->_recv ) };
                 }
@@ -4975,7 +5057,7 @@ struct _when_any_op_base< R, completion_signatures< Sigs... >, Count > : _when_a
 
         _when_any_op_base( R r, Count pending ) noexcept(
             std::is_nothrow_move_constructible_v< R > )
-          : _when_any_core< Count >( pending )
+          : _when_core< Count >( pending )
           , _recv( std::move( r ) )
         {
         }
@@ -5002,7 +5084,7 @@ struct _when_any_op_base< R, completion_signatures< Sigs... >, Count > : _when_a
                         return;
                 }
                 ::new ( static_cast< void* >( _result ) ) _stored_t< Sig >( (Args&&) args... );
-                this->_won( &_finish_of< Sig > );
+                this->_finish_with( &_finish_of< Sig > );
         }
 
         bool _finish_stopped() noexcept
@@ -5018,7 +5100,7 @@ struct _when_any_op_base< R, completion_signatures< Sigs... >, Count > : _when_a
         }
 
         template < typename Sig >
-        static void _finish_of( _when_any_core< Count >& core, bool destroy ) noexcept
+        static void _finish_of( _when_core< Count >& core, bool destroy ) noexcept
         {
                 auto& op     = static_cast< _when_any_op_base& >( core );
                 auto& stored = *std::launder( reinterpret_cast< _stored_t< Sig >* >( op._result ) );
@@ -5088,7 +5170,7 @@ struct _when_any_op : _when_any_op_base< R, Sigs, _uint_for_t< sizeof...( Ss ) +
                 if constexpr ( _base::_stoppable )
                         this->_rcb.emplace(
                             get_stop_token( ecor::get_env( this->_recv ) ),
-                            _when_any_on_stop< _count_t >{ this } );
+                            _when_on_stop< _count_t >{ this } );
                 _ops.start();
         }
 
@@ -5106,8 +5188,7 @@ struct _when_any_sender
         }
 
         template < typename S, typename Env >
-        using _operand_completions =
-            _decay_sigs_t< _sender_completions_t< S, _when_any_env< Env > > >;
+        using _operand_completions = _decay_sigs_t< _sender_completions_t< S, _when_env< Env > > >;
 
         template < typename Env >
         using _stopped = std::conditional_t<
@@ -5188,6 +5269,371 @@ _when_any_sender< Ss..., S > operator||( _when_any_sender< Ss... > o, S s )
 
 /// -------------------------------------------------------------------------------
 
+/// Where `when_all` keeps one operand's values until every operand has completed.
+template < typename Tuple >
+struct _when_all_slot
+{
+        _manual_slot< Tuple > _v;
+
+        template < typename... Args >
+        void store( Args&&... args )
+        {
+                _v.emplace( (Args&&) args... );
+        }
+
+        [[nodiscard]] auto refs() noexcept
+        {
+                return std::apply(
+                    []( auto&... a ) {
+                            return std::forward_as_tuple( a... );
+                    },
+                    *_v );
+        }
+};
+
+template <>
+struct _when_all_slot< std::tuple<> >
+{
+        void store() noexcept
+        {
+        }
+
+        [[nodiscard]] static std::tuple<> refs() noexcept
+        {
+                return {};
+        }
+};
+
+template < typename R, typename Sigs, typename Count, typename... Slots >
+struct _when_all_op_base;
+
+/// The part of `when_all`'s operation state that its operands' receivers reach: the counting
+/// core shared with `when_any`, the values of each operand, and the first error.
+template < typename R, typename... Sigs, typename Count, typename... Slots >
+struct _when_all_op_base< R, completion_signatures< Sigs... >, Count, Slots... >
+  : _when_core< Count >
+{
+        using _core_t   = _when_core< Count >;
+        using _env_t    = std::remove_cvref_t< env_type< R > >;
+        using _rtoken_t = _stop_token_of_t< _env_t >;
+
+        template < typename Sig >
+        struct _error_of
+        {
+                using type = std::tuple<>;
+        };
+
+        template < typename E >
+        struct _error_of< set_error_t( E ) >
+        {
+                using type = std::tuple< E >;
+        };
+
+        static constexpr bool _has_values = ( _is_sig_of< set_value_t, Sigs > || ... );
+        static constexpr bool _stoppable  = !unstoppable_token< _rtoken_t >;
+        static constexpr bool _trivial =
+            ( std::is_trivially_destructible_v< typename _error_of< Sigs >::type > && ... );
+        static constexpr std::size_t _error_size =
+            std::max( { std::size_t{ 1 }, sizeof( typename _error_of< Sigs >::type )... } );
+        static constexpr std::size_t _error_align =
+            std::max( { std::size_t{ 1 }, alignof( typename _error_of< Sigs >::type )... } );
+
+        using _callback_t = typename _rtoken_t::template callback_type< _when_on_stop< Count > >;
+
+        template < std::size_t I >
+        struct _r
+        {
+                using receiver_concept = receiver_t;
+
+                _when_all_op_base* _op;
+
+                template < typename... Args >
+                void set_value( Args&&... args ) noexcept
+                {
+                        _op->template _value< I >( (Args&&) args... );
+                }
+
+                template < typename E >
+                void set_error( E&& e ) noexcept
+                {
+                        _op->_error( (E&&) e );
+                }
+
+                void set_stopped() noexcept
+                {
+                        _op->_stopped();
+                }
+
+                [[nodiscard]] _when_env< _env_t > get_env() const noexcept
+                {
+                        return { _op->_stop.get_token(), ecor::get_env( _op->_recv ) };
+                }
+        };
+
+        _when_all_op_base( R r, Count pending ) noexcept(
+            std::is_nothrow_move_constructible_v< R > )
+          : _core_t( pending )
+          , _recv( std::move( r ) )
+        {
+        }
+
+        ~_when_all_op_base()
+                requires( _trivial )
+        = default;
+
+        ~_when_all_op_base()
+                requires( !_trivial )
+        {
+                if ( this->_finish )
+                        this->_finish( *this, true );
+        }
+
+        /// Values are kept only while nothing has failed.
+        template < std::size_t I, typename... Args >
+        void _value( Args&&... args ) noexcept
+        {
+                if ( this->_finish == &_finish_values )
+                        std::get< I >( _slots ).store( (Args&&) args... );
+                this->_arrive();
+        }
+
+        /// The first error wins, even over an earlier stop; later errors are dropped.
+        template < typename E >
+        void _error( E&& e ) noexcept
+        {
+                using sig_t = set_error_t( std::decay_t< E > );
+                static_assert(
+                    _contains_type< sig_t, Sigs... >::value,
+                    "an operand completed with an error its completion signatures do not list" );
+                if ( this->_finish != &_finish_values && this->_finish != &_finish_stopped ) {
+                        this->_arrive();
+                        return;
+                }
+                ::new ( static_cast< void* >( _error_buf ) )
+                    std::tuple< std::decay_t< E > >( (E&&) e );
+                this->_finish_with( &_finish_error< std::decay_t< E > > );
+        }
+
+        void _stopped() noexcept
+        {
+                if ( this->_finish == &_finish_values )
+                        this->_finish_with( &_finish_stopped );
+                else
+                        this->_arrive();
+        }
+
+        void _forget_receiver_stop() noexcept
+        {
+                if constexpr ( _stoppable )
+                        _rcb.reset();
+        }
+
+        static void _finish_values( _core_t& core, bool destroy ) noexcept
+        {
+                if ( destroy )
+                        return;
+                auto& op = static_cast< _when_all_op_base& >( core );
+                op._forget_receiver_stop();
+                if constexpr ( _has_values )
+                        std::apply(
+                            [&]( auto&&... v ) {
+                                    op._recv.set_value( std::move( v )... );
+                            },
+                            std::apply(
+                                []( auto&... slot ) {
+                                        return std::tuple_cat( slot.refs()... );
+                                },
+                                op._slots ) );
+        }
+
+        static void _finish_stopped( _core_t& core, bool destroy ) noexcept
+        {
+                if ( destroy )
+                        return;
+                auto& op = static_cast< _when_all_op_base& >( core );
+                op._forget_receiver_stop();
+                if constexpr ( _contains_type< set_stopped_t(), Sigs... >::value )
+                        op._recv.set_stopped();
+        }
+
+        template < typename E >
+        static void _finish_error( _core_t& core, bool destroy ) noexcept
+        {
+                auto& op = static_cast< _when_all_op_base& >( core );
+                auto& stored =
+                    *std::launder( reinterpret_cast< std::tuple< E >* >( op._error_buf ) );
+                if ( destroy ) {
+                        std::destroy_at( &stored );
+                        return;
+                }
+                op._forget_receiver_stop();
+                op._recv.set_error( std::move( std::get< 0 >( stored ) ) );
+        }
+
+        R                      _recv;
+        std::tuple< Slots... > _slots;
+        /// Holds the first error, as a `std::tuple< E >`, whenever `_finish` is an error's.
+        alignas( _error_align ) unsigned char _error_buf[_error_size];
+        ECOR_NO_UNIQUE_ADDRESS std::conditional_t< _stoppable, std::optional< _callback_t >, unit >
+                               _rcb;
+};
+
+template < typename Base, std::size_t I, typename... Ss >
+struct _when_all_ops
+{
+        explicit _when_all_ops( Base* /*op*/ ) noexcept
+        {
+        }
+
+        static void start() noexcept
+        {
+        }
+};
+
+template < typename Base, std::size_t I, typename S, typename... Ss >
+struct _when_all_ops< Base, I, S, Ss... > : _when_all_ops< Base, I + 1, Ss... >
+{
+        using _r = typename Base::template _r< I >;
+
+        _when_all_ops( Base* op, S& s, Ss&... ss )
+          : _when_all_ops< Base, I + 1, Ss... >( op, ss... )
+          , _op( std::move( s ).connect( _r{ op } ) )
+        {
+        }
+
+        void start()
+        {
+                _op.start();
+                _when_all_ops< Base, I + 1, Ss... >::start();
+        }
+
+        connect_type< S, _r > _op;
+};
+
+template < typename R, typename Sigs, typename Slots, typename... Ss >
+struct _when_all_op;
+
+template < typename R, typename Sigs, typename... Slots, typename... Ss >
+struct _when_all_op< R, Sigs, std::tuple< Slots... >, Ss... >
+  : _when_all_op_base< R, Sigs, _uint_for_t< sizeof...( Ss ) + 1 >, Slots... >
+{
+        using operation_state_concept = operation_state_t;
+        using _count_t                = _uint_for_t< sizeof...( Ss ) + 1 >;
+        using _base                   = _when_all_op_base< R, Sigs, _count_t, Slots... >;
+
+        explicit _when_all_op( R r, Ss&... ss )
+          : _base( std::move( r ), sizeof...( Ss ) )
+          , _ops( this, ss... )
+        {
+        }
+
+        /// Touches nothing after the operands' `start()`: the last may destroy this object.
+        void start() noexcept
+        {
+                this->_finish = &_base::_finish_values;
+                if constexpr ( _base::_stoppable )
+                        this->_rcb.emplace(
+                            get_stop_token( ecor::get_env( this->_recv ) ),
+                            _when_on_stop< _count_t >{ this } );
+                _ops.start();
+        }
+
+        _when_all_ops< _base, 0, Ss... > _ops;
+};
+
+/// What `when_all` over the senders `Ss...` completes with when its receiver's environment is
+/// `Env`.
+template < typename Env, typename... Ss >
+struct _when_all_traits
+{
+        template < typename S >
+        using _sigs = _decay_sigs_t< _sender_completions_t< S, _when_env< Env > > >;
+
+        template < typename S >
+        using _value = _value_completion< _sigs< S > >;
+
+        static_assert(
+            ( ( _value< Ss >::count <= 1 ) && ... ),
+            "when_all takes senders that each complete with at most one kind of value" );
+
+        static constexpr bool _all_have_value = ( ( _value< Ss >::count == 1 ) && ... );
+
+        using _all_values = _tuple_cat_t< typename _value< Ss >::values_tuple... >;
+        using _value_sigs = std::conditional_t<
+            _all_have_value,
+            _set_value_of_tuple_t< _all_values >,
+            completion_signatures<> >;
+
+        using completions =
+            _sigs_merge_t< _value_sigs, _filter_out_t< set_value_t, _sigs< Ss > >... >;
+
+        using slots = std::tuple< _when_all_slot< typename _value< Ss >::values_tuple >... >;
+};
+
+template < typename... Ss >
+struct _when_all_sender
+{
+        using sender_concept = sender_t;
+
+        explicit _when_all_sender( Ss... ss )
+          : _ss( std::move( ss )... )
+        {
+        }
+
+        template < typename Env >
+        using _traits = _when_all_traits< std::remove_cvref_t< Env >, Ss... >;
+
+        template < typename R >
+        using _op_t = _when_all_op<
+            R,
+            typename _traits< env_type< R > >::completions,
+            typename _traits< env_type< R > >::slots,
+            Ss... >;
+
+        template < typename Env >
+        typename _traits< Env >::completions get_completion_signatures( Env&& /*env*/ ) noexcept
+        {
+                return {};
+        }
+
+        template < receiver R >
+        _op_t< R > connect( R receiver )
+        {
+                static_assert(
+                    receiver_for< R, _when_all_sender >,
+                    "Receiver does not satisfy the requirements for the combined completion signatures of the senders" );
+                return std::apply(
+                    [&]( Ss&... ss ) {
+                            return _op_t< R >( std::move( receiver ), ss... );
+                    },
+                    _ss );
+        }
+
+private:
+        std::tuple< Ss... > _ss;
+};
+
+/// Starts every sender and, once all have completed with a value, completes with all their values
+/// in operand order. The first error or stop asks the others to stop; once every operand has
+/// completed, the first error is delivered, or `set_stopped()`. An error outranks an earlier stop.
+/// A stop requested by the receiver reaches every operand; values that all operands still
+/// deliver are passed on. Each operand completes with at most one kind of value.
+///
+/// Usage: `auto [t, p] = co_await ecor::when_all( read_temperature( bus ), read_pressure( bus ) );`
+struct _when_all_t
+{
+        template < sender... Ss >
+                requires( sizeof...( Ss ) > 0 )
+        _when_all_sender< Ss... > operator()( Ss... ss ) const
+        {
+                return _when_all_sender< Ss... >( std::move( ss )... );
+        }
+};
+
+inline constexpr _when_all_t when_all{};
+
+/// -------------------------------------------------------------------------------
+
 template < sender S >
 struct _as_variant
 {
@@ -5207,16 +5653,9 @@ struct _as_variant
             _decay_t >::type;
 
         template < typename Env >
-        using _error = _filter_errors_of_t< _s_completions< Env > >;
-
-        template < typename Env >
-        using _stopped = _filter_stopped_of_t< _s_completions< Env > >;
-
-        template < typename Env >
         using _completions = _sigs_concat_t<
             completion_signatures< set_value_t( _values< Env > ) >,
-            _error< Env >,
-            _stopped< Env > >;
+            _filter_out_t< set_value_t, _s_completions< Env > > >;
 
         _as_variant( S s )
           : _s( std::move( s ) )
@@ -5300,12 +5739,6 @@ struct _err_to_val
         using _s_completions = _sender_completions_t< S, Env >;
 
         template < typename Env >
-        using _s_values = _filter_values_of_t< _s_completions< Env > >;
-
-        template < typename Env >
-        using _stopped = _filter_stopped_of_t< _s_completions< Env > >;
-
-        template < typename Env >
         using _s_errors_as_val = typename _filter_map_tag<
             completion_signatures<>,
             set_error_t,
@@ -5313,8 +5746,9 @@ struct _err_to_val
             _sig_generator_t< set_value_t >::type >::type;
 
         template < typename Env >
-        using _completions =
-            _sigs_concat_t< _s_values< Env >, _s_errors_as_val< Env >, _stopped< Env > >;
+        using _completions = _sigs_concat_t<
+            _filter_out_t< set_error_t, _s_completions< Env > >,
+            _s_errors_as_val< Env > >;
 
         template < typename Env >
         _completions< Env > get_completion_signatures( Env&& /*env*/ ) noexcept
@@ -5387,11 +5821,7 @@ struct _sink_err
         using _s_completions = _sender_completions_t< S, Env >;
 
         template < typename Env >
-        using _s_errors = typename _filter_map_tag<
-            std::variant<>,
-            set_error_t,
-            _s_completions< Env >,
-            _type_identity_t >::type;
+        using _s_errors = _filter_errors_as_variant_t< _s_completions< Env > >;
 
         template < typename Env >
         using _s_errors_as_val = std::optional< _s_errors< Env > >;
@@ -5512,12 +5942,6 @@ struct _then
         using _s_completions = _sender_completions_t< S, Env >;
 
         template < typename Env >
-        using _s_errors = _filter_errors_of_t< _s_completions< Env > >;
-
-        template < typename Env >
-        using _s_stopped = _filter_stopped_of_t< _s_completions< Env > >;
-
-        template < typename Env >
         using _s_mapped_values = typename _filter_map_tag<
             completion_signatures<>,
             set_value_t,
@@ -5525,8 +5949,9 @@ struct _then
             _then_value_sig< F >::template type >::type;
 
         template < typename Env >
-        using _completions =
-            _sigs_merge_t< _s_mapped_values< Env >, _s_errors< Env >, _s_stopped< Env > >;
+        using _completions = _sigs_merge_t<
+            _s_mapped_values< Env >,
+            _filter_out_t< set_value_t, _s_completions< Env > > >;
 
         template < typename Env >
         _completions< Env > get_completion_signatures( Env&& /*env*/ ) noexcept
@@ -5606,6 +6031,394 @@ inline constexpr struct then_t
         }
 
 } then{};
+
+/// -------------------------------------------------------------------------------
+
+template < typename... Ts >
+struct inplace_variant;
+
+/// The completions of every sender that `F` returns for the arguments in `ArgTuples`.
+template < typename F, typename Env, typename ArgTuples >
+struct _let_returned_sigs;
+
+template < typename F, typename Env, typename... Tuples >
+struct _let_returned_sigs< F, Env, _type_list< Tuples... > >
+{
+        static_assert(
+            ( sender< _apply_result_t< F, Tuples& > > && ... ),
+            "the function given to let_value, let_error or let_stopped must return a sender" );
+
+        using type =
+            _sigs_merge_t< _sender_completions_t< _apply_result_t< F, Tuples& >, Env >... >;
+};
+
+/// Runs the predecessor `S`, then the sender `F` returns for its completion on `Tag`'s channel.
+/// `ArgTuples` is the `_decayed_args_of_t` of that channel.
+///
+/// The two operations share `_ops`: the predecessor's is destroyed inside its own completion,
+/// once the arguments are copied out of it, and the next one is built in its place. The
+/// arguments stay until this operation is destroyed. `_continue()` runs inside the
+/// predecessor's completion and touches nothing after the next operation's `start()`.
+template < typename Tag, typename S, typename F, typename R, typename ArgTuples >
+struct _let_op;
+
+/// `S` never completes on `Tag`'s channel, so `F` is never called. It is kept because `S` may use
+/// what it captured.
+template < typename Tag, typename S, typename F, typename R >
+struct _let_op< Tag, S, F, R, _type_list<> >
+{
+        using operation_state_concept = operation_state_t;
+
+        _let_op( S&& s, F f, R r )
+          : _f( std::move( f ) )
+          , _op( ecor::connect( std::move( s ), std::move( r ) ) )
+        {
+        }
+
+        _let_op( _let_op const& )            = delete;
+        _let_op& operator=( _let_op const& ) = delete;
+
+        void start()
+        {
+                _op.start();
+        }
+
+        ECOR_NO_UNIQUE_ADDRESS F _f;
+        connect_type< S, R >     _op;
+};
+
+template < typename S, typename F, typename R, typename... Tuples >
+        requires( sizeof...( Tuples ) > 0 )
+struct _let_op< set_value_t, S, F, R, _type_list< Tuples... > >
+{
+        using operation_state_concept = operation_state_t;
+
+        struct _pred_r
+        {
+                using receiver_concept = receiver_t;
+
+                _let_op* _op;
+
+                template < typename... A >
+                void set_value( A&&... a )
+                {
+                        _op->_continue( (A&&) a... );
+                }
+
+                template < typename E >
+                void set_error( E&& e )
+                {
+                        _op->_r.set_error( (E&&) e );
+                }
+
+                void set_stopped()
+                {
+                        _op->_r.set_stopped();
+                }
+
+                [[nodiscard]] env_type< R > get_env() const noexcept
+                {
+                        return ecor::get_env( _op->_r );
+                }
+        };
+
+        using _pred_op_t = connect_type< S, _pred_r >;
+
+        template < typename Tuple >
+        using _next_op_t = connect_type< _apply_result_t< F, Tuple& >, _receiver_ref< R > >;
+
+        _let_op( S&& s, F f, R r )
+          : _r( std::move( r ) )
+          , _f( std::move( f ) )
+        {
+                _ops.template emplace_empty_from< _pred_op_t >( [&] {
+                        return ecor::connect( std::move( s ), _pred_r{ this } );
+                } );
+        }
+
+        _let_op( _let_op const& )            = delete;
+        _let_op& operator=( _let_op const& ) = delete;
+
+        void start()
+        {
+                _ops.template get< _pred_op_t >().start();
+        }
+
+        template < typename... A >
+        void _continue( A&&... a )
+        {
+                using values_t = std::tuple< std::decay_t< A >... >;
+
+                values_t& values = _values.template emplace_empty< values_t >( (A&&) a... );
+                _ops.reset();
+                auto& next = _ops.template emplace_empty_from< _next_op_t< values_t > >( [&] {
+                        return ecor::connect(
+                            std::apply( std::move( _f ), values ), _receiver_ref< R >{ &_r } );
+                } );
+                next.start();
+        }
+
+        R _r;
+        F _f;
+
+        inplace_variant< Tuples... >                                           _values;
+        _unique_into_t< inplace_variant, _pred_op_t, _next_op_t< Tuples >... > _ops;
+};
+
+template < typename S, typename F, typename R, typename... Errors >
+        requires( sizeof...( Errors ) > 0 )
+struct _let_op< set_error_t, S, F, R, _type_list< std::tuple< Errors >... > >
+{
+        using operation_state_concept = operation_state_t;
+
+        struct _pred_r
+        {
+                using receiver_concept = receiver_t;
+
+                _let_op* _op;
+
+                template < typename... A >
+                void set_value( A&&... a )
+                {
+                        _op->_r.set_value( (A&&) a... );
+                }
+
+                template < typename E >
+                void set_error( E&& e )
+                {
+                        _op->_continue( (E&&) e );
+                }
+
+                void set_stopped()
+                {
+                        _op->_r.set_stopped();
+                }
+
+                [[nodiscard]] env_type< R > get_env() const noexcept
+                {
+                        return ecor::get_env( _op->_r );
+                }
+        };
+
+        using _pred_op_t = connect_type< S, _pred_r >;
+
+        template < typename Error >
+        using _next_op_t = connect_type< std::invoke_result_t< F, Error& >, _receiver_ref< R > >;
+
+        _let_op( S&& s, F f, R r )
+          : _r( std::move( r ) )
+          , _f( std::move( f ) )
+        {
+                _ops.template emplace_empty_from< _pred_op_t >( [&] {
+                        return ecor::connect( std::move( s ), _pred_r{ this } );
+                } );
+        }
+
+        _let_op( _let_op const& )            = delete;
+        _let_op& operator=( _let_op const& ) = delete;
+
+        void start()
+        {
+                _ops.template get< _pred_op_t >().start();
+        }
+
+        template < typename E >
+        void _continue( E&& e )
+        {
+                using error_t = std::decay_t< E >;
+
+                error_t& error = _error.template emplace_empty< error_t >( (E&&) e );
+                _ops.reset();
+                auto& next = _ops.template emplace_empty_from< _next_op_t< error_t > >( [&] {
+                        return ecor::connect(
+                            std::invoke( std::move( _f ), error ), _receiver_ref< R >{ &_r } );
+                } );
+                next.start();
+        }
+
+        R _r;
+        F _f;
+
+        inplace_variant< Errors... >                                           _error;
+        _unique_into_t< inplace_variant, _pred_op_t, _next_op_t< Errors >... > _ops;
+};
+
+template < typename S, typename F, typename R >
+struct _let_op< set_stopped_t, S, F, R, _type_list< std::tuple<> > >
+{
+        using operation_state_concept = operation_state_t;
+
+        struct _pred_r
+        {
+                using receiver_concept = receiver_t;
+
+                _let_op* _op;
+
+                template < typename... A >
+                void set_value( A&&... a )
+                {
+                        _op->_r.set_value( (A&&) a... );
+                }
+
+                template < typename E >
+                void set_error( E&& e )
+                {
+                        _op->_r.set_error( (E&&) e );
+                }
+
+                void set_stopped()
+                {
+                        _op->_continue();
+                }
+
+                [[nodiscard]] env_type< R > get_env() const noexcept
+                {
+                        return ecor::get_env( _op->_r );
+                }
+        };
+
+        using _pred_op_t = connect_type< S, _pred_r >;
+        using _next_op_t = connect_type< std::invoke_result_t< F >, _receiver_ref< R > >;
+
+        _let_op( S&& s, F f, R r )
+          : _r( std::move( r ) )
+          , _f( std::move( f ) )
+        {
+                _ops.template emplace_empty_from< _pred_op_t >( [&] {
+                        return ecor::connect( std::move( s ), _pred_r{ this } );
+                } );
+        }
+
+        _let_op( _let_op const& )            = delete;
+        _let_op& operator=( _let_op const& ) = delete;
+
+        void start()
+        {
+                _ops.template get< _pred_op_t >().start();
+        }
+
+        void _continue()
+        {
+                _ops.reset();
+                auto& next = _ops.template emplace_empty_from< _next_op_t >( [&] {
+                        return ecor::connect(
+                            std::invoke( std::move( _f ) ), _receiver_ref< R >{ &_r } );
+                } );
+                next.start();
+        }
+
+        R _r;
+        F _f;
+
+        _unique_into_t< inplace_variant, _pred_op_t, _next_op_t > _ops;
+};
+
+/// Runs `F` on the arguments of `S`'s completion on `Tag`'s channel, and continues with the sender
+/// `F` returns; the other channels pass through. `F` gets lvalues of decayed copies of the
+/// arguments, kept until the returned sender has completed. `S` may complete on the channel in
+/// several ways, or in none, in which case `F` is never called. An exception from copying the
+/// arguments, from `F` or from connecting the sender it returns escapes from `S`'s completion,
+/// and the receiver is never completed.
+template < typename Tag, sender S, typename F >
+struct _let_sender
+{
+        using sender_concept = sender_t;
+
+        template < typename Env >
+        using _pred_sigs_t = _sender_completions_t< S, std::remove_cvref_t< Env > >;
+
+        template < typename Env >
+        using _arg_tuples_t = _decayed_args_of_t< Tag, _pred_sigs_t< Env > >;
+
+        template < typename Env >
+        using _completions = _sigs_merge_t<
+            _filter_out_t< Tag, _pred_sigs_t< Env > >,
+            typename _let_returned_sigs< F, std::remove_cvref_t< Env >, _arg_tuples_t< Env > >::
+                type >;
+
+        template < typename Env >
+        _completions< Env > get_completion_signatures( Env&& /*env*/ ) noexcept
+        {
+                return {};
+        }
+
+        template < receiver R >
+        auto connect( R receiver ) &&
+        {
+                static_assert(
+                    receiver_for< R, _let_sender >,
+                    "Receiver does not satisfy the requirements for the let adaptor's completion signatures" );
+                return _let_op< Tag, S, F, R, _arg_tuples_t< env_type< R > > >(
+                    std::move( _s ), std::move( _f ), std::move( receiver ) );
+        }
+
+        S _s;
+        F _f;
+};
+
+template < typename Tag, typename F >
+struct _let_closure
+{
+        F _f;
+};
+
+template < sender S, typename Tag, typename F >
+auto operator|( S s, _let_closure< Tag, F > c )
+{
+        return _let_sender< Tag, S, F >{ std::move( s ), std::move( c._f ) };
+}
+
+template < typename Tag >
+struct _let_t
+{
+        template < typename F >
+        auto operator()( F f ) const
+        {
+                return _let_closure< Tag, F >{ std::move( f ) };
+        }
+
+        template < sender S, typename F >
+        auto operator()( S s, F f ) const
+        {
+                return _let_sender< Tag, S, F >{ std::move( s ), std::move( f ) };
+        }
+};
+
+/// P2300's `let_value`: when the predecessor completes with values, calls `f` with them and runs
+/// the sender `f` returns, whose completion becomes the result. An error or a stop of the
+/// predecessor goes straight to the receiver, without calling `f`.
+///
+/// `f` gets each value as an lvalue reference to a copy that lives until the returned sender has
+/// completed, so that sender may refer to it.
+///
+/// Unlike in P2300, nothing turns an exception into an error: `f` must not throw.
+///
+/// Usage: `read_header( dev ) | ecor::let_value( []( header& h ) { return read_body( h ); } )`
+inline constexpr _let_t< set_value_t > let_value{};
+
+/// P2300's `let_error`: when the predecessor completes with an error, calls `f` with it and runs
+/// the sender `f` returns, whose completion becomes the result. A value or a stop of the
+/// predecessor goes straight to the receiver, without calling `f`.
+///
+/// `f` gets the error as an lvalue reference to a copy that lives until the returned sender has
+/// completed. It must accept every error type the predecessor can complete with.
+///
+/// Unlike in P2300, nothing turns an exception into an error: `f` must not throw.
+///
+/// Usage: `connect_to( peer ) | ecor::let_error( []( net_error& e ) { return reconnect( e ); } )`
+inline constexpr _let_t< set_error_t > let_error{};
+
+/// P2300's `let_stopped`: when the predecessor completes as stopped, calls `f` without arguments
+/// and runs the sender `f` returns, whose completion becomes the result. A value or an error of
+/// the predecessor goes straight to the receiver, without calling `f`.
+///
+/// The returned sender sees the same stop token as the predecessor: when the receiver requested
+/// the stop, it starts with the stop already requested.
+///
+/// Unlike in P2300, nothing turns an exception into an error: `f` must not throw.
+///
+/// Usage: `fetch( url ) | ecor::let_stopped( [] { return ecor::just( cached_page() ); } )`
+inline constexpr _let_t< set_stopped_t > let_stopped{};
 
 /// -------------------------------------------------------------------------------
 
@@ -5695,6 +6508,90 @@ inline constexpr struct unstoppable_t
 auto operator|( sender auto s, unstoppable_t /*tag*/ )
 {
         return unstoppable( std::move( s ) );
+}
+
+/// Turns the one value `T` of `S` into `std::optional< T >`, and a stop of `S` into an empty
+/// optional; errors pass through. `S` sees the receiver's environment unchanged.
+///
+/// Usage: `std::optional< int > r = co_await ( read( dev ) | ecor::stopped_as_optional );`
+///
+/// It holds nothing beyond `S` and the receiver, and registers no stop callback.
+template < sender S >
+struct _stopped_as_optional
+{
+        using sender_concept = sender_t;
+
+        template < typename Env >
+        using _sigs_t = _sender_completions_t< S, std::remove_cvref_t< Env > >;
+
+        template < typename Env >
+        using _values_t = typename _value_completion< _sigs_t< Env > >::values_tuple;
+
+        template < typename Env >
+        using _value_t = std::decay_t< std::tuple_element_t< 0, _values_t< Env > > >;
+
+        template < typename Env >
+        auto get_completion_signatures( Env&& /*env*/ ) noexcept
+        {
+                static_assert(
+                    std::tuple_size_v< _values_t< Env > > == 1,
+                    "stopped_as_optional takes a sender with exactly one value completion of exactly "
+                    "one argument; adapt it with then or as_variant first" );
+                return _sigs_merge_t<
+                    completion_signatures< set_value_t( std::optional< _value_t< Env > > ) >,
+                    _filter_errors_of_t< _sigs_t< Env > > >{};
+        }
+
+        template < typename R >
+        struct _recv : R
+        {
+                using receiver_concept = receiver_t;
+                using _value_type      = _value_t< env_type< R > >;
+
+                explicit _recv( R r )
+                  : R( std::move( r ) )
+                {
+                }
+
+                template < typename A >
+                void set_value( A&& a )
+                {
+                        R::set_value( std::optional< _value_type >( std::in_place, (A&&) a ) );
+                }
+
+                void set_stopped()
+                {
+                        R::set_value( std::optional< _value_type >() );
+                }
+        };
+
+        template < receiver R >
+        auto connect( R receiver ) &&
+        {
+                static_assert(
+                    receiver_for< R, _stopped_as_optional >,
+                    "Receiver does not satisfy the requirements for stopped_as_optional's completion signatures" );
+                return std::move( _s ).connect( _recv< R >{ std::move( receiver ) } );
+        }
+
+        S _s;
+};
+
+/// CPO wrapping a sender in `_stopped_as_optional`, P2300's `stopped_as_optional`: a task can catch
+/// a stop as an empty optional, clean up, and end stopped with `co_await ecor::just_stopped()`.
+inline constexpr struct stopped_as_optional_t
+{
+        template < sender S >
+        auto operator()( S s ) const
+        {
+                return _stopped_as_optional< S >{ std::move( s ) };
+        }
+
+} stopped_as_optional{};
+
+auto operator|( sender auto s, stopped_as_optional_t /*tag*/ )
+{
+        return stopped_as_optional( std::move( s ) );
 }
 
 /// -------------------------------------------------------------------------------
@@ -6859,9 +7756,8 @@ struct _queue_call_sigs< completion_signatures< S... > >
 {
         using _sigs = completion_signatures< S... >;
 
-        static constexpr bool        basic = ( signature< S > && ... && true );
-        static constexpr std::size_t values =
-            std::variant_size_v< _filter_values_as_variant_tuple_t< _sigs > >;
+        static constexpr bool        basic   = ( signature< S > && ... && true );
+        static constexpr std::size_t values  = _value_completion< _sigs >::count;
         static constexpr std::size_t stopped = std::variant_size_v<
             typename _filter_map_tag< std::variant<>, set_stopped_t, _sigs, std::tuple >::type >;
         static constexpr bool at_most_one_argument =

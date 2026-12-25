@@ -594,7 +594,7 @@ from its `connect()` prvalue: a `std::tuple` of operation states would need them
 `when_any`'s stop handling and its stored result, on top of that: +110 to +176 on a plain receiver
 without a stop token; +294 to +392 in a task with operands of one type, of which ~120 is the stop
 callback machinery (`_register`, `request_stop`, zll's `_link`) that any other stop callback in a
-firmware already pays and 56 the shared `_when_any_core`. Each distinct completion signature costs a
+firmware already pays and 56 the shared `_when_core`. Each distinct completion signature costs a
 finishing function and a store: a child task among four operand types, +308 to +1162. Building an
 `inplace_stop_token`'s callback into the core as a node, instead of
 `std::optional< inplace_stop_callback< F > >`, measured −1334 on the `or` family (about −38 per

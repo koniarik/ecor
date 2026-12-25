@@ -952,12 +952,31 @@ TEST_CASE( "_tuple_cat_t - the tuple of every element in order" )
                        std::tuple< int, char, int& > > );
 }
 
-TEST_CASE( "_is_value_sig and _set_value_of_tuple_t" )
+struct ut_category
 {
-        static_assert( _is_value_sig< set_value_t() > );
-        static_assert( _is_value_sig< set_value_t( int, char ) > );
-        static_assert( !_is_value_sig< set_error_t( int ) > );
-        static_assert( !_is_value_sig< set_stopped_t() > );
+        char  operator()( int&, long& );
+        short operator()( int&&, long&& );
+        int   operator()( int const&, long const& );
+        void  operator()();
+};
+
+TEST_CASE( "_apply_result_t - the elements have the value category of the tuple" )
+{
+        using tuple_t = std::tuple< int, long >;
+        static_assert( std::same_as< _apply_result_t< ut_category, tuple_t& >, char > );
+        static_assert( std::same_as< _apply_result_t< ut_category, tuple_t >, short > );
+        static_assert( std::same_as< _apply_result_t< ut_category, tuple_t const& >, int > );
+        static_assert( std::same_as< _apply_result_t< ut_category, std::tuple<> >, void > );
+}
+
+TEST_CASE( "_is_sig_of and _set_value_of_tuple_t" )
+{
+        static_assert( _is_sig_of< set_value_t, set_value_t() > );
+        static_assert( _is_sig_of< set_value_t, set_value_t( int, char ) > );
+        static_assert( !_is_sig_of< set_value_t, set_error_t( int ) > );
+        static_assert( !_is_sig_of< set_value_t, set_stopped_t() > );
+        static_assert( _is_sig_of< set_error_t, set_error_t( int& ) > );
+        static_assert( _is_sig_of< set_stopped_t, set_stopped_t() > );
         static_assert( std::same_as<
                        _set_value_of_tuple_t< std::tuple<> >,
                        completion_signatures< set_value_t() > > );
@@ -1000,6 +1019,108 @@ TEST_CASE( "_decay_sigs_t - decays every argument of every signature" )
                            set_stopped_t() > > );
         static_assert(
             std::same_as< _decay_sigs_t< completion_signatures<> >, completion_signatures<> > );
+}
+
+TEST_CASE( "_filter_out_t - drops the completions of one tag, keeps the others in order" )
+{
+        using sigs_t = completion_signatures<
+            set_stopped_t(),
+            set_value_t( int& ),
+            set_error_t( char ),
+            set_value_t() >;
+        static_assert( std::same_as<
+                       _filter_out_t< set_value_t, sigs_t >,
+                       completion_signatures< set_stopped_t(), set_error_t( char ) > > );
+        static_assert(
+            std::same_as<
+                _filter_out_t< set_stopped_t, sigs_t >,
+                completion_signatures< set_value_t( int& ), set_error_t( char ), set_value_t() > > );
+        static_assert( std::same_as<
+                       _filter_out_t< set_error_t, completion_signatures< set_error_t( int ) > >,
+                       completion_signatures<> > );
+}
+
+TEST_CASE( "_decayed_args_of_t - one tuple per distinct list of decayed arguments" )
+{
+        using sigs_t = completion_signatures<
+            set_value_t( int& ),
+            set_error_t( char const& ),
+            set_value_t( int, std::string const& ),
+            set_value_t( int const& ),
+            set_value_t() >;
+        static_assert(
+            std::same_as<
+                _decayed_args_of_t< set_value_t, sigs_t >,
+                _type_list< std::tuple< int >, std::tuple< int, std::string >, std::tuple<> > > );
+        static_assert( std::same_as<
+                       _decayed_args_of_t< set_error_t, sigs_t >,
+                       _type_list< std::tuple< char > > > );
+        static_assert( std::same_as< _decayed_args_of_t< set_stopped_t, sigs_t >, _type_list<> > );
+}
+
+/// Can be moved but not copied, and keeps what it was completed with.
+struct rr_recv
+{
+        using receiver_concept = receiver_t;
+
+        inplace_stop_source*   stop;
+        std::unique_ptr< int > owned   = nullptr;
+        int*                   ref     = nullptr;
+        std::string            error   = "";
+        int                    stopped = 0;
+
+        void set_value( std::unique_ptr< int >&& p, int& r )
+        {
+                owned = std::move( p );
+                ref   = &r;
+        }
+
+        void set_error( std::string&& e )
+        {
+                error = std::move( e );
+        }
+
+        void set_stopped()
+        {
+                ++stopped;
+        }
+
+        [[nodiscard]] stop_token_env< inplace_stop_token > get_env() const noexcept
+        {
+                return { stop->get_token() };
+        }
+};
+
+TEST_CASE( "_receiver_ref - completes the receiver it points at, and has its environment" )
+{
+        using ref_t = _receiver_ref< rr_recv >;
+        static_assert( receiver< ref_t > );
+        static_assert( std::is_trivially_copyable_v< ref_t > );
+        static_assert( std::same_as< env_type< ref_t >, env_type< rr_recv > > );
+
+        inplace_stop_source stop;
+        rr_recv             recv{ .stop = &stop };
+        ref_t               ref{ &recv };
+
+        int  x = 1;
+        auto p = std::make_unique< int >( 42 );
+        ref.set_value( std::move( p ), x );
+        CHECK( p == nullptr );
+        REQUIRE( recv.owned != nullptr );
+        CHECK( *recv.owned == 42 );
+        CHECK( recv.ref == &x );
+
+        ref.set_error( std::string{ "failed" } );
+        CHECK( recv.error == "failed" );
+
+        CHECK( recv.stopped == 0 );
+        ref.set_stopped();
+        CHECK( recv.stopped == 1 );
+
+        auto const token = get_stop_token( ecor::get_env( ref ) );
+        CHECK( !token.stop_requested() );
+        stop.request_stop();
+        CHECK( token.stop_requested() );
 }
 
 using wa_source_t =
@@ -2122,8 +2243,2018 @@ TEST_CASE( "just_stopped - as a when_any operand, it stops the others" )
         CHECK( log.calls() == 1 );
 }
 
+struct so_log
+{
+        int                  values = 0;
+        std::optional< int > got;
+        int                  errors = 0;
+        int                  error  = -1;
+        int                  stops  = 0;
+};
+
+struct so_recv
+{
+        using receiver_concept = receiver_t;
+
+        so_log*                    log;
+        inplace_stop_source const* stop = nullptr;
+
+        void set_value( std::optional< int > v )
+        {
+                ++log->values;
+                log->got = v;
+        }
+
+        void set_error( int e )
+        {
+                ++log->errors;
+                log->error = e;
+        }
+
+        void set_stopped()
+        {
+                ++log->stops;
+        }
+
+        [[nodiscard]] stop_token_env< inplace_stop_token > get_env() const noexcept
+        {
+                return { stop ? stop->get_token() : inplace_stop_token{} };
+        }
+};
+
+struct so_ptr_recv
+{
+        using receiver_concept = receiver_t;
+
+        std::optional< std::unique_ptr< int > >* got;
+
+        void set_value( std::optional< std::unique_ptr< int > > v )
+        {
+                *got = std::move( v );
+        }
+
+        [[nodiscard]] empty_env get_env() const noexcept
+        {
+                return {};
+        }
+};
+
+/// Only for its completion signatures.
+struct so_cref_sender
+{
+        using sender_concept        = sender_t;
+        using completion_signatures = ecor::completion_signatures< set_value_t( int const& ) >;
+};
+
+static task< void > so_awaits( task_ctx&, wa_task_source_t& a, std::optional< int >& r, bool& done )
+{
+        r    = co_await ( a.schedule() | ecor::stopped_as_optional );
+        done = true;
+}
+
+static task< void >
+so_cleans_up_then_stops( task_ctx&, wa_task_source_t& a, bool& cleaned, bool& after )
+{
+        auto r  = co_await ( a.schedule() | ecor::stopped_as_optional );
+        cleaned = true;
+        if ( !r )
+                co_await ecor::just_stopped();
+        after = true;
+}
+
+TEST_CASE( "stopped_as_optional - a value, a stop and an error" )
+{
+        wa_source_t         a;
+        so_log              log;
+        inplace_stop_source stop;
+        auto op = ( a.schedule() | ecor::stopped_as_optional ).connect( so_recv{ &log, &stop } );
+        op.start();
+
+        SUBCASE( "a value becomes an engaged optional" )
+        {
+                a.query_next()->set_value( 3 );
+                CHECK( log.values == 1 );
+                CHECK( log.got == 3 );
+        }
+        SUBCASE( "a stop becomes an empty optional" )
+        {
+                stop.request_stop();
+                CHECK( a.query_next() == nullptr );
+                CHECK( log.values == 1 );
+                CHECK_FALSE( log.got );
+        }
+        SUBCASE( "an error passes through" )
+        {
+                a.query_next()->set_error( 7 );
+                CHECK( log.errors == 1 );
+                CHECK( log.error == 7 );
+                CHECK( log.values == 0 );
+        }
+        CHECK( log.stops == 0 );
+}
+
+TEST_CASE( "stopped_as_optional - completion signatures and size" )
+{
+        wa_source_t a;
+        using s_t = decltype( a.schedule() | ecor::stopped_as_optional );
+        static_assert(
+            std::same_as<
+                _sender_completions_t< s_t, stop_token_env< inplace_stop_token > >,
+                completion_signatures< set_value_t( std::optional< int > ), set_error_t( int ) > > );
+        static_assert( std::same_as<
+                       _sender_completions_t<
+                           decltype( so_cref_sender{} | ecor::stopped_as_optional ),
+                           empty_env >,
+                       completion_signatures< set_value_t( std::optional< int > ) > > );
+        static_assert( std::same_as<
+                       _sender_completions_t<
+                           decltype( ecor::just( 1 ) | ecor::stopped_as_optional ),
+                           empty_env >,
+                       completion_signatures< set_value_t( std::optional< int > ) > > );
+        static_assert( std::same_as< s_t, decltype( ecor::stopped_as_optional( a.schedule() ) ) > );
+        static_assert(
+            sizeof( connect_type< s_t, so_recv > ) ==
+            sizeof( connect_type< decltype( a.schedule() ), so_recv > ) );
+}
+
+TEST_CASE( "stopped_as_optional - a stop inside the stop callback" )
+{
+        nd_mem              mem;
+        wa_queue_t          q{ mem };
+        inplace_stop_source stop;
+
+        SUBCASE( "an empty optional at once" )
+        {
+                so_log log;
+                auto   op =
+                    ( q.pop_value() | ecor::stopped_as_optional ).connect( so_recv{ &log, &stop } );
+                op.start();
+                stop.request_stop();
+                CHECK( log.values == 1 );
+                CHECK_FALSE( log.got );
+        }
+        SUBCASE( "a receiver that destroys the operation" )
+        {
+                std::vector< std::string > log;
+                op_slot                    slot;
+                auto&                      op = slot.emplace_from( [&] {
+                        return ( q.pop_value() | ecor::stopped_as_optional )
+                            .connect( self_destroying_recv{ &log, &slot, stop.get_token() } );
+                } );
+                op.start();
+                stop.request_stop();
+                CHECK( log == std::vector< std::string >{ "value" } );
+                CHECK( slot.untouched() );
+        }
+}
+
+TEST_CASE( "stopped_as_optional - a receiver may destroy the operation in its completion" )
+{
+        wa_source_t                a;
+        std::vector< std::string > log;
+        op_slot                    slot;
+        auto&                      op = slot.emplace_from( [&] {
+                return ( a.schedule() | ecor::stopped_as_optional )
+                    .connect( self_destroying_recv{ &log, &slot } );
+        } );
+        op.start();
+        SUBCASE( "a value" )
+        {
+                a.query_next()->set_value( 3 );
+                CHECK( log == std::vector< std::string >{ "value" } );
+        }
+        SUBCASE( "an error" )
+        {
+                a.query_next()->set_error( 7 );
+                CHECK( log == std::vector< std::string >{ "error" } );
+        }
+        CHECK( slot.untouched() );
+}
+
+TEST_CASE( "stopped_as_optional - a move-only value" )
+{
+        std::optional< std::unique_ptr< int > > got;
+        auto op = ( ecor::just( std::make_unique< int >( 2 ) ) | ecor::stopped_as_optional )
+                      .connect( so_ptr_recv{ &got } );
+        op.start();
+        REQUIRE( got );
+        REQUIRE( *got );
+        CHECK( **got == 2 );
+}
+
+TEST_CASE( "stopped_as_optional - in a task, a stop lets the task carry on" )
+{
+        nd_mem               mem;
+        task_ctx             ctx{ mem };
+        wa_task_source_t     a;
+        inplace_stop_source  parent;
+        std::optional< int > r    = 5;
+        bool                 done = false;
+
+        auto op = so_awaits( ctx, a, r, done ).connect( wa_parent_recv{ &parent } );
+        op.start();
+        ctx.core.run_once();
+        CHECK( !a.empty() );
+
+        parent.request_stop();
+        CHECK( a.query_next() == nullptr );
+        CHECK_FALSE( done );
+        ctx.core.run_once();
+        CHECK( done );
+        CHECK_FALSE( r );
+}
+
+TEST_CASE( "stopped_as_optional - a task cleans up after a stop, then ends stopped" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        wa_task_source_t           a;
+        inplace_stop_source        parent;
+        std::vector< std::string > log;
+        bool                       cleaned = false;
+        bool                       after   = false;
+
+        auto op = so_cleans_up_then_stops( ctx, a, cleaned, after )
+                      .connect( js_log_recv{ &log, &parent } );
+        op.start();
+        ctx.core.run_once();
+
+        SUBCASE( "stopped" )
+        {
+                parent.request_stop();
+                CHECK( a.query_next() == nullptr );
+                while ( ctx.core.run_once() ) {
+                }
+                CHECK( cleaned );
+                CHECK_FALSE( after );
+                CHECK( log == std::vector< std::string >{ "stopped" } );
+        }
+        SUBCASE( "a value" )
+        {
+                a.query_next()->set_value( 1 );
+                while ( ctx.core.run_once() ) {
+                }
+                CHECK( cleaned );
+                CHECK( after );
+                CHECK( log == std::vector< std::string >{ "value" } );
+        }
+}
+
+struct wl_log
+{
+        int         values = 0;
+        int         a      = -1;
+        int         b      = -1;
+        std::string s;
+        int         errors = 0;
+        int         error  = -1;
+        int         stops  = 0;
+
+        [[nodiscard]] int calls() const
+        {
+                return values + errors + stops;
+        }
+};
+
+struct wl_recv
+{
+        using receiver_concept = receiver_t;
+
+        wl_log*                    log;
+        inplace_stop_source const* stop = nullptr;
+
+        void set_value( int a, int b )
+        {
+                ++log->values;
+                log->a = a;
+                log->b = b;
+        }
+
+        void set_error( int e )
+        {
+                ++log->errors;
+                log->error = e;
+        }
+
+        void set_stopped()
+        {
+                ++log->stops;
+        }
+
+        [[nodiscard]] stop_token_env< inplace_stop_token > get_env() const noexcept
+        {
+                return { stop ? stop->get_token() : inplace_stop_token{} };
+        }
+};
+
+/// Without a stop token in its environment.
+struct wl_plain_recv
+{
+        using receiver_concept = receiver_t;
+
+        wl_log* log;
+
+        void set_value( int a, int b )
+        {
+                ++log->values;
+                log->a = a;
+                log->b = b;
+        }
+
+        void set_error( int e )
+        {
+                ++log->errors;
+                log->error = e;
+        }
+
+        void set_stopped()
+        {
+                ++log->stops;
+        }
+
+        [[nodiscard]] empty_env get_env() const noexcept
+        {
+                return {};
+        }
+};
+
+struct wl_other_token_recv
+{
+        using receiver_concept = receiver_t;
+
+        wl_log*                    log;
+        inplace_stop_source const* stop;
+
+        void set_value( int a, int b )
+        {
+                ++log->values;
+                log->a = a;
+                log->b = b;
+        }
+
+        void set_error( int e )
+        {
+                ++log->errors;
+                log->error = e;
+        }
+
+        void set_stopped()
+        {
+                ++log->stops;
+        }
+
+        [[nodiscard]] stop_token_env< wa_other_token > get_env() const noexcept
+        {
+                return { wa_other_token{ stop->get_token() } };
+        }
+};
+
+struct wl_mixed_recv
+{
+        using receiver_concept = receiver_t;
+
+        wl_log* log;
+
+        void set_value( int a, std::string s )
+        {
+                ++log->values;
+                log->a = a;
+                log->s = std::move( s );
+        }
+
+        void set_stopped()
+        {
+                ++log->stops;
+        }
+
+        [[nodiscard]] empty_env get_env() const noexcept
+        {
+                return {};
+        }
+};
+
+struct wl_ptr_recv
+{
+        using receiver_concept = receiver_t;
+
+        std::unique_ptr< int >* p;
+        int*                    i;
+
+        void set_value( std::unique_ptr< int > a, int b )
+        {
+                *p = std::move( a );
+                *i = b;
+        }
+
+        void set_error( int /*e*/ )
+        {
+        }
+
+        void set_stopped()
+        {
+        }
+
+        [[nodiscard]] empty_env get_env() const noexcept
+        {
+                return {};
+        }
+};
+
+struct wl_counted_recv
+{
+        using receiver_concept = receiver_t;
+
+        int*         delivered;
+        std::string* error = nullptr;
+
+        void set_value( wa_counted a, wa_counted b )
+        {
+                *delivered = a.v + b.v;
+        }
+
+        void set_error( std::string const& e )
+        {
+                if ( error )
+                        *error = e;
+        }
+
+        void set_stopped()
+        {
+        }
+
+        [[nodiscard]] empty_env get_env() const noexcept
+        {
+                return {};
+        }
+};
+
+/// Polled without completing stopped entries, so an operand can fail after a stop request.
+using wl_plain_source_t =
+    ll_source< unit, set_value_t( int ), set_error_t( int ), set_stopped_t() >;
+using wl_int_source_t         = ll_source< unit, set_value_t( int ) >;
+using wl_str_source_t         = ll_source< unit, set_value_t( std::string ) >;
+using wl_counted_err_source_t = ll_source<
+    unit,
+    set_value_t( wa_counted ),
+    set_error_t( std::string ),
+    set_stopped_t(),
+    get_stopped_t() >;
+/// Polled without completing stopped entries, so an operand can deliver a value after a failure.
+using wl_counted_plain_source_t =
+    ll_source< unit, set_value_t( wa_counted ), set_error_t( std::string ), set_stopped_t() >;
+using wl_counted_error_source_t =
+    ll_source< unit, set_value_t( int ), set_error_t( wa_counted ), set_stopped_t() >;
+
+struct wl_counted_error_recv
+{
+        using receiver_concept = receiver_t;
+
+        int* errors;
+
+        void set_value( int /*a*/, int /*b*/ )
+        {
+        }
+
+        void set_error( wa_counted /*e*/ )
+        {
+                ++*errors;
+        }
+
+        void set_stopped()
+        {
+        }
+
+        [[nodiscard]] empty_env get_env() const noexcept
+        {
+                return {};
+        }
+};
+
+static task< void >
+wl_awaits_both( task_ctx&, wa_task_source_t& a, wa_task_source_t& b, int& x, int& y, bool& done )
+{
+        auto [l, r] = co_await ecor::when_all( a.schedule(), b.schedule() );
+        x           = l;
+        y           = r;
+        done        = true;
+}
+
+static task< int > wl_child( task_ctx&, wa_task_source_t& s )
+{
+        co_return co_await s.schedule();
+}
+
+static task< void > wl_awaits_children(
+    task_ctx&         ctx,
+    wa_task_source_t& a,
+    wa_task_source_t& b,
+    int&              x,
+    int&              y,
+    bool&             done )
+{
+        auto [l, r] = co_await ecor::when_all( wl_child( ctx, a ), wl_child( ctx, b ) );
+        x           = l;
+        y           = r;
+        done        = true;
+}
+
+template < typename Cfg >
+static task< void, Cfg > wl_awaits_both_cfg( task_ctx&, wa_task_source_t& a, wa_task_source_t& b )
+{
+        co_await ecor::when_all( a.schedule(), b.schedule() );
+}
+
+TEST_CASE( "when_all - values arrive in operand order once every operand has one" )
+{
+        wa_source_t a, b;
+        wl_log      log;
+        auto        op = ecor::when_all( a.schedule(), b.schedule() ).connect( wl_recv{ &log } );
+        op.start();
+
+        b.query_next()->set_value( 2 );
+        CHECK( log.calls() == 0 );
+        a.query_next()->set_value( 1 );
+        CHECK( log.values == 1 );
+        CHECK( log.a == 1 );
+        CHECK( log.b == 2 );
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "when_all - operands of different shapes" )
+{
+        wl_int_source_t i;
+        wl_str_source_t s;
+        using sender_t = decltype( ecor::when_all( i.schedule(), ecor::just(), s.schedule() ) );
+        static_assert( std::same_as<
+                       _sender_completions_t< sender_t, empty_env >,
+                       completion_signatures< set_value_t( int, std::string ) > > );
+
+        wl_log log;
+        auto   op = ecor::when_all( i.schedule(), ecor::just(), s.schedule() )
+                        .connect( wl_mixed_recv{ &log } );
+        op.start();
+        s.query_next()->set_value( std::string( "s" ) );
+        CHECK( log.calls() == 0 );
+        i.query_next()->set_value( 1 );
+        CHECK( log.values == 1 );
+        CHECK( log.a == 1 );
+        CHECK( log.s == "s" );
+}
+
+TEST_CASE( "when_all - an error stops the rest and arrives once they finished" )
+{
+        wa_source_t a, b;
+        wl_log      log;
+
+        SUBCASE( "with a stop token" )
+        {
+                auto op = ecor::when_all( a.schedule(), b.schedule() ).connect( wl_recv{ &log } );
+                op.start();
+                b.query_next()->set_error( 7 );
+                CHECK( log.calls() == 0 );
+                CHECK( a.query_next() == nullptr );
+        }
+        SUBCASE( "without a stop token" )
+        {
+                auto op =
+                    ecor::when_all( a.schedule(), b.schedule() ).connect( wl_plain_recv{ &log } );
+                op.start();
+                b.query_next()->set_error( 7 );
+                CHECK( log.calls() == 0 );
+                CHECK( a.query_next() == nullptr );
+        }
+        CHECK( log.errors == 1 );
+        CHECK( log.error == 7 );
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "when_all - the first error wins, also over an earlier stop" )
+{
+        wl_plain_source_t a, b;
+        wl_log            log;
+        auto op = ecor::when_all( a.schedule(), b.schedule() ).connect( wl_recv{ &log } );
+        op.start();
+
+        SUBCASE( "an error, then an error" )
+        {
+                b.query_next()->set_error( 7 );
+                a.query_next()->set_error( 5 );
+                CHECK( log.errors == 1 );
+                CHECK( log.error == 7 );
+        }
+        SUBCASE( "a stop, then an error" )
+        {
+                b.query_next()->set_stopped();
+                a.query_next()->set_error( 5 );
+                CHECK( log.errors == 1 );
+                CHECK( log.error == 5 );
+                CHECK( log.stops == 0 );
+        }
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "when_all - a stopped operand stops the rest" )
+{
+        wa_source_t a, b;
+        wl_log      log;
+        auto        op = ecor::when_all( a.schedule(), b.schedule() ).connect( wl_recv{ &log } );
+        op.start();
+        b.query_next()->set_stopped();
+        CHECK( log.calls() == 0 );
+        CHECK( a.query_next() == nullptr );
+        CHECK( log.stops == 1 );
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "when_all - a value after a failure is dropped" )
+{
+        wl_plain_source_t a, b;
+        wl_log            log;
+        auto op = ecor::when_all( a.schedule(), b.schedule() ).connect( wl_recv{ &log } );
+        op.start();
+        b.query_next()->set_error( 7 );
+        a.query_next()->set_value( 1 );
+        CHECK( log.errors == 1 );
+        CHECK( log.error == 7 );
+        CHECK( log.values == 0 );
+}
+
+TEST_CASE( "when_all - a value after a failure is not kept" )
+{
+        wa_counted::alive = 0;
+        wl_counted_plain_source_t a, b;
+        int                       delivered = 0;
+        std::string               error;
+        {
+                auto op = ecor::when_all( a.schedule(), b.schedule() )
+                              .connect( wl_counted_recv{ &delivered, &error } );
+                op.start();
+                a.query_next()->set_error( std::string( "e" ) );
+                b.query_next()->set_value( wa_counted{ 5 } );
+                CHECK( error == "e" );
+                CHECK( wa_counted::alive == 0 );
+        }
+        CHECK( wa_counted::alive == 0 );
+        CHECK( delivered == 0 );
+}
+
+TEST_CASE( "when_all - the receiver's stop reaches every operand" )
+{
+        wa_source_t         a, b;
+        wl_log              log;
+        inplace_stop_source stop;
+
+        SUBCASE( "inplace_stop_token" )
+        {
+                auto op =
+                    ecor::when_all( a.schedule(), b.schedule() ).connect( wl_recv{ &log, &stop } );
+                op.start();
+                stop.request_stop();
+                CHECK( log.calls() == 0 );
+                CHECK( a.query_next() == nullptr );
+                CHECK( log.calls() == 0 );
+                CHECK( b.query_next() == nullptr );
+        }
+        SUBCASE( "another token type" )
+        {
+                auto op = ecor::when_all( a.schedule(), b.schedule() )
+                              .connect( wl_other_token_recv{ &log, &stop } );
+                op.start();
+                stop.request_stop();
+                CHECK( log.calls() == 0 );
+                CHECK( a.query_next() == nullptr );
+                CHECK( log.calls() == 0 );
+                CHECK( b.query_next() == nullptr );
+        }
+        CHECK( log.stops == 1 );
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "when_all - values that arrive after the receiver's stop are delivered" )
+{
+        wl_int_source_t     a, b;
+        wl_log              log;
+        inplace_stop_source stop;
+        using sender_t = decltype( ecor::when_all( a.schedule(), b.schedule() ) );
+        static_assert( std::same_as<
+                       _sender_completions_t< sender_t, stop_token_env< inplace_stop_token > >,
+                       completion_signatures< set_value_t( int, int ) > > );
+
+        auto op = ecor::when_all( a.schedule(), b.schedule() ).connect( wl_recv{ &log, &stop } );
+        op.start();
+        stop.request_stop();
+        a.query_next()->set_value( 1 );
+        b.query_next()->set_value( 2 );
+        CHECK( log.values == 1 );
+        CHECK( log.a == 1 );
+        CHECK( log.b == 2 );
+        CHECK( log.stops == 0 );
+}
+
+TEST_CASE( "when_all - a stop requested before start()" )
+{
+        wa_source_t         a, b;
+        wl_log              log;
+        inplace_stop_source stop;
+        stop.request_stop();
+        auto op = ecor::when_all( a.schedule(), b.schedule() ).connect( wl_recv{ &log, &stop } );
+        op.start();
+        CHECK( log.calls() == 0 );
+        CHECK( a.query_next() == nullptr );
+        CHECK( b.query_next() == nullptr );
+        CHECK( log.stops == 1 );
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "when_all - operands that complete inside start()" )
+{
+        wl_log log;
+        SUBCASE( "all of them" )
+        {
+                auto op =
+                    ecor::when_all( ecor::just( 1 ), ecor::just( 2 ) ).connect( wl_recv{ &log } );
+                op.start();
+                CHECK( log.values == 1 );
+                CHECK( log.a == 1 );
+                CHECK( log.b == 2 );
+        }
+        SUBCASE( "one of them" )
+        {
+                wa_source_t a;
+                auto        op =
+                    ecor::when_all( ecor::just( 1 ), a.schedule() ).connect( wl_recv{ &log } );
+                op.start();
+                CHECK( log.calls() == 0 );
+                a.query_next()->set_value( 2 );
+                CHECK( log.values == 1 );
+                CHECK( log.a == 1 );
+                CHECK( log.b == 2 );
+        }
+}
+
+TEST_CASE( "when_all - an operand completes inside a failing operand's stop request" )
+{
+        nd_mem      mem;
+        wa_queue_t  q{ mem };
+        wa_source_t a;
+
+        SUBCASE( "the receiver destroys the operation" )
+        {
+                std::vector< std::string > log;
+                op_slot                    slot;
+                auto&                      op = slot.emplace_from( [&] {
+                        return ecor::when_all( a.schedule(), q.pop_value() )
+                            .connect( self_destroying_recv{ &log, &slot } );
+                } );
+                op.start();
+                a.query_next()->set_error( 7 );
+                CHECK( log == std::vector< std::string >{ "error" } );
+                CHECK( slot.untouched() );
+        }
+        SUBCASE( "the error arrives" )
+        {
+                wl_log log;
+                auto op = ecor::when_all( a.schedule(), q.pop_value() ).connect( wl_recv{ &log } );
+                op.start();
+                a.query_next()->set_error( 7 );
+                CHECK( log.errors == 1 );
+                CHECK( log.error == 7 );
+        }
+}
+
+TEST_CASE( "when_all - a receiver may destroy the operation in its completion" )
+{
+        nd_mem                     mem;
+        std::vector< std::string > log;
+        op_slot                    slot;
+
+        SUBCASE( "every operand completes inside the receiver's stop" )
+        {
+                wa_queue_t          q1{ mem }, q2{ mem };
+                inplace_stop_source stop;
+                auto&               op = slot.emplace_from( [&] {
+                        return ecor::when_all( q1.pop_value(), q2.pop_value() )
+                            .connect( self_destroying_recv{ &log, &slot, stop.get_token() } );
+                } );
+                op.start();
+                stop.request_stop();
+                CHECK( log == std::vector< std::string >{ "stopped" } );
+        }
+        SUBCASE( "the values" )
+        {
+                wa_source_t a, b;
+                auto&       op = slot.emplace_from( [&] {
+                        return ecor::when_all( a.schedule(), b.schedule() )
+                            .connect( self_destroying_recv{ &log, &slot } );
+                } );
+                op.start();
+                b.query_next()->set_value( 2 );
+                a.query_next()->set_value( 1 );
+                CHECK( log == std::vector< std::string >{ "value" } );
+        }
+        SUBCASE( "every operand completes inside start()" )
+        {
+                auto& op = slot.emplace_from( [&] {
+                        return ecor::when_all( ecor::just( 1 ), ecor::just( 2 ) )
+                            .connect( self_destroying_recv{ &log, &slot } );
+                } );
+                op.start();
+                CHECK( log == std::vector< std::string >{ "value" } );
+        }
+        SUBCASE( "an error stored on the heap, delivered by the last operand" )
+        {
+                wl_counted_plain_source_t a, b;
+                auto&                     op = slot.emplace_from( [&] {
+                        return ecor::when_all( a.schedule(), b.schedule() )
+                            .connect( self_destroying_recv{ &log, &slot } );
+                } );
+                op.start();
+                a.query_next()->set_error( std::string( 64, 'e' ) );
+                b.query_next()->set_value( wa_counted{ 1 } );
+                CHECK( log == std::vector< std::string >{ "error" } );
+        }
+        CHECK( slot.untouched() );
+}
+
+TEST_CASE( "when_all - nested in when_any" )
+{
+        nd_mem                     mem;
+        wa_queue_t                 q1{ mem }, q2{ mem };
+        wa_source_t                a;
+        std::vector< std::string > log;
+        op_slot                    slot;
+        inplace_stop_source        stop;
+        auto&                      op = slot.emplace_from( [&] {
+                return ecor::when_any(
+                           ecor::when_all( q1.pop_value(), q2.pop_value() ), a.schedule() )
+                    .connect( self_destroying_recv{ &log, &slot, stop.get_token() } );
+        } );
+        op.start();
+
+        SUBCASE( "the other operand wins" )
+        {
+                a.query_next()->set_value( 1 );
+                CHECK( log == std::vector< std::string >{ "value" } );
+        }
+        SUBCASE( "the receiver's stop" )
+        {
+                stop.request_stop();
+                CHECK( a.query_next() == nullptr );
+                CHECK( log == std::vector< std::string >{ "stopped" } );
+        }
+        CHECK( slot.untouched() );
+}
+
+TEST_CASE( "when_all - a stop requested during start() before every operand started" )
+{
+        inplace_stop_source stop;
+        wl_log              log;
+        auto                op = ecor::when_all( wa_stop_then_stopped{ &stop }, ecor::just( 2 ) )
+                                     .connect( wl_recv{ &log } );
+        op.start();
+        CHECK( log.stops == 1 );
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "when_all - stored values and errors are destroyed with the operation" )
+{
+        wa_counted::alive = 0;
+        SUBCASE( "a value never delivered" )
+        {
+                wa_counted_source_t a, b;
+                int                 delivered = 0;
+                {
+                        auto op = ecor::when_all( a.schedule(), b.schedule() )
+                                      .connect( wl_counted_recv{ &delivered } );
+                        op.start();
+                        b.query_next()->set_value( wa_counted{ 5 } );
+                        CHECK( wa_counted::alive == 1 );
+                }
+                CHECK( wa_counted::alive == 0 );
+                CHECK( a.empty() );
+                CHECK( delivered == 0 );
+        }
+        SUBCASE( "delivered values" )
+        {
+                wa_counted_source_t a, b;
+                int                 delivered = 0;
+                {
+                        auto op = ecor::when_all( a.schedule(), b.schedule() )
+                                      .connect( wl_counted_recv{ &delivered } );
+                        op.start();
+                        b.query_next()->set_value( wa_counted{ 5 } );
+                        a.query_next()->set_value( wa_counted{ 3 } );
+                        CHECK( delivered == 8 );
+                }
+                CHECK( wa_counted::alive == 0 );
+        }
+        SUBCASE( "an error that allocates, over a pending value" )
+        {
+                wl_counted_err_source_t a, b;
+                int                     delivered = 0;
+                {
+                        auto op = ecor::when_all( a.schedule(), b.schedule() )
+                                      .connect( wl_counted_recv{ &delivered } );
+                        op.start();
+                        b.query_next()->set_value( wa_counted{ 5 } );
+                        a.query_next()->set_error( std::string( 64, 'e' ) );
+                }
+                CHECK( wa_counted::alive == 0 );
+        }
+}
+
+TEST_CASE( "when_all - a stored error is destroyed with the operation, delivered or not" )
+{
+        wa_counted::alive = 0;
+        wl_counted_error_source_t a, b;
+        int                       errors = 0;
+        SUBCASE( "delivered" )
+        {
+                {
+                        auto op = ecor::when_all( a.schedule(), b.schedule() )
+                                      .connect( wl_counted_error_recv{ &errors } );
+                        op.start();
+                        a.query_next()->set_error( wa_counted{ 7 } );
+                        b.query_next()->set_value( 1 );
+                        CHECK( errors == 1 );
+                }
+                CHECK( wa_counted::alive == 0 );
+        }
+        SUBCASE( "never delivered" )
+        {
+                {
+                        auto op = ecor::when_all( a.schedule(), b.schedule() )
+                                      .connect( wl_counted_error_recv{ &errors } );
+                        op.start();
+                        a.query_next()->set_error( wa_counted{ 7 } );
+                        CHECK( wa_counted::alive == 1 );
+                }
+                CHECK( wa_counted::alive == 0 );
+                CHECK( b.empty() );
+                CHECK( errors == 0 );
+        }
+}
+
+/// Counts its completions; its stop token comes from `stop`.
+struct wl_stop_log_recv
+{
+        using receiver_concept = receiver_t;
+
+        wl_log*                    log;
+        inplace_stop_source const* stop;
+
+        void set_value( int /*a*/, int /*b*/ )
+        {
+                ++log->values;
+        }
+
+        void set_error( int /*e*/ )
+        {
+                ++log->errors;
+        }
+
+        void set_stopped()
+        {
+                ++log->stops;
+        }
+
+        [[nodiscard]] stop_token_env< inplace_stop_token > get_env() const noexcept
+        {
+                return { stop->get_token() };
+        }
+};
+
+TEST_CASE( "when_all - a stop requested after it completed does not complete it again" )
+{
+        wl_plain_source_t   a, b;
+        inplace_stop_source stop;
+        wl_log              log;
+        auto                op =
+            ecor::when_all( a.schedule(), b.schedule() ).connect( wl_stop_log_recv{ &log, &stop } );
+        op.start();
+        SUBCASE( "after its values" )
+        {
+                a.query_next()->set_value( 1 );
+                b.query_next()->set_value( 2 );
+                CHECK( log.values == 1 );
+        }
+        SUBCASE( "after an error" )
+        {
+                a.query_next()->set_error( 7 );
+                b.query_next()->set_value( 2 );
+                CHECK( log.errors == 1 );
+        }
+        SUBCASE( "after a stop" )
+        {
+                a.query_next()->set_stopped();
+                b.query_next()->set_value( 2 );
+                CHECK( log.stops == 1 );
+        }
+        CHECK( log.values + log.errors + log.stops == 1 );
+        stop.request_stop();
+        CHECK( log.values + log.errors + log.stops == 1 );
+}
+
+TEST_CASE( "when_all - a move-only value" )
+{
+        wa_source_t            a;
+        std::unique_ptr< int > p;
+        int                    i = 0;
+        auto op = ecor::when_all( ecor::just( std::make_unique< int >( 3 ) ), a.schedule() )
+                      .connect( wl_ptr_recv{ &p, &i } );
+        op.start();
+        a.query_next()->set_value( 4 );
+        REQUIRE( p );
+        CHECK( *p == 3 );
+        CHECK( i == 4 );
+}
+
+TEST_CASE( "when_all - completion signatures" )
+{
+        wl_int_source_t i;
+        wl_str_source_t s;
+        wa_source_t     a, b;
+        static_assert( std::same_as<
+                       _sender_completions_t<
+                           decltype( ecor::when_all( i.schedule(), s.schedule() ) ),
+                           empty_env >,
+                       completion_signatures< set_value_t( int, std::string ) > > );
+        static_assert( std::same_as<
+                       _sender_completions_t<
+                           decltype( ecor::when_all( a.schedule(), b.schedule() ) ),
+                           stop_token_env< inplace_stop_token > >,
+                       completion_signatures<
+                           set_value_t( int, int ),
+                           set_error_t( int ),
+                           set_stopped_t() > > );
+        static_assert( std::same_as<
+                       _sender_completions_t<
+                           decltype( ecor::when_all( so_cref_sender{}, ecor::just( 2 ) ) ),
+                           empty_env >,
+                       completion_signatures< set_value_t( int, int ) > > );
+        static_assert( std::same_as<
+                       _sender_completions_t<
+                           decltype( ecor::when_all( ecor::just_error( 1 ), ecor::just( 2 ) ) ),
+                           empty_env >,
+                       completion_signatures< set_error_t( int ) > > );
+        static_assert( std::same_as<
+                       _sender_completions_t<
+                           decltype( ecor::when_all( ecor::just( 1 ), ecor::just( 2 ) ) ),
+                           stop_token_env< inplace_stop_token > >,
+                       completion_signatures< set_value_t( int, int ) > > );
+}
+
+TEST_CASE( "when_all - co_await in a task" )
+{
+        nd_mem           mem;
+        task_ctx         ctx{ mem };
+        wa_task_source_t a, b;
+        int              x = 0, y = 0;
+        bool             done = false;
+
+        auto op = wl_awaits_both( ctx, a, b, x, y, done ).connect( _dummy_receiver{} );
+        op.start();
+        ctx.core.run_once();
+        CHECK( !a.empty() );
+        CHECK( !b.empty() );
+        a.query_next()->set_value( 1 );
+        CHECK_FALSE( done );
+        b.query_next()->set_value( 2 );
+        CHECK_FALSE( done );
+        ctx.core.run_once();
+        CHECK( done );
+        CHECK( x == 1 );
+        CHECK( y == 2 );
+}
+
+TEST_CASE( "when_all - a task awaits every child task it was given" )
+{
+        nd_mem           mem;
+        task_ctx         ctx{ mem };
+        wa_task_source_t a, b;
+        int              x = 0, y = 0;
+        bool             done = false;
+
+        auto op = wl_awaits_children( ctx, a, b, x, y, done ).connect( _dummy_receiver{} );
+        op.start();
+        while ( ctx.core.run_once() ) {
+        }
+        a.query_next()->set_value( 1 );
+        while ( ctx.core.run_once() ) {
+        }
+        CHECK_FALSE( done );
+        b.query_next()->set_value( 2 );
+        while ( ctx.core.run_once() ) {
+        }
+        CHECK( done );
+        CHECK( x == 1 );
+        CHECK( y == 2 );
+}
+
+TEST_CASE( "when_all - the parent's stop ends the task stopped" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        wa_task_source_t           a, b;
+        inplace_stop_source        parent;
+        std::vector< std::string > log;
+        int                        x = 0, y = 0;
+        bool                       done = false;
+
+        auto op = wl_awaits_both( ctx, a, b, x, y, done ).connect( js_log_recv{ &log, &parent } );
+        op.start();
+        ctx.core.run_once();
+        parent.request_stop();
+        CHECK( a.query_next() == nullptr );
+        CHECK( b.query_next() == nullptr );
+        ctx.core.run_once();
+        CHECK_FALSE( done );
+        CHECK( log == std::vector< std::string >{ "stopped" } );
+}
+
+TEST_CASE_TEMPLATE(
+    "when_all - a task destroyed while it awaits leaves nothing registered",
+    Cfg,
+    task_default_cfg,
+    _owning_cfg )
+{
+        nd_mem              mem;
+        task_ctx            ctx{ mem };
+        wa_task_source_t    a, b;
+        inplace_stop_source parent;
+        {
+                auto op =
+                    wl_awaits_both_cfg< Cfg >( ctx, a, b ).connect( wa_parent_recv{ &parent } );
+                op.start();
+                ctx.core.run_once();
+                CHECK( !a.empty() );
+                CHECK( !b.empty() );
+        }
+        CHECK( a.empty() );
+        CHECK( b.empty() );
+        parent.request_stop();
+        CHECK( mem.live == 0 );
+}
+
 template < typename Cfg >
 static task< int, Cfg > tc_returns_int( task_ctx&, std::vector< std::string >& log );
+
+TEST_CASE( "when_all - a task operand that finishes last may be destroyed by the receiver" )
+{
+        poison_mem                            mem;
+        task_ctx                              ctx{ mem };
+        std::vector< std::string >            log;
+        op_slot                               slot;
+        ll_source< unit, set_value_t( int ) > src;
+        auto&                                 op = slot.emplace_from( [&] {
+                return ecor::when_all(
+                           src.schedule(), tc_returns_int< task_default_cfg >( ctx, log ) )
+                    .connect( self_destroying_recv{ &log, &slot } );
+        } );
+        op.start();
+        src.query_next()->set_value( 1 );
+        CHECK( log.empty() );
+        ctx.core.run_once();
+        CHECK( log == std::vector< std::string >{ "local", "value" } );
+        CHECK( slot.untouched() );
+        CHECK( mem.all_freed() );
+        CHECK( mem.freed_untouched() );
+}
+
+struct lt_str_recv
+{
+        using receiver_concept = receiver_t;
+
+        std::vector< std::string >* got;
+
+        void set_value( std::string s )
+        {
+                got->push_back( std::move( s ) );
+        }
+
+        [[nodiscard]] empty_env get_env() const noexcept
+        {
+                return {};
+        }
+};
+
+struct lt_ptr_recv
+{
+        using receiver_concept = receiver_t;
+
+        std::unique_ptr< int >* got;
+
+        void set_value( std::unique_ptr< int > p )
+        {
+                *got = std::move( p );
+        }
+
+        [[nodiscard]] empty_env get_env() const noexcept
+        {
+                return {};
+        }
+};
+
+/// Accepts every completion and counts them.
+struct lt_any_recv
+{
+        using receiver_concept = receiver_t;
+
+        int* calls;
+
+        void set_value( auto&&... /*v*/ )
+        {
+                ++*calls;
+        }
+
+        void set_error( auto&& /*e*/ )
+        {
+                ++*calls;
+        }
+
+        void set_stopped()
+        {
+                ++*calls;
+        }
+
+        [[nodiscard]] empty_env get_env() const noexcept
+        {
+                return {};
+        }
+};
+
+using lt_two_values_source_t = ll_source< unit, set_value_t( int ), set_value_t( std::string ) >;
+
+static task< int > lt_double( task_ctx&, int v )
+{
+        co_return v * 2;
+}
+
+static task< void >
+lt_awaits( task_ctx&, wa_task_source_t& a, wa_task_source_t& b, int& r, bool& done )
+{
+        r    = co_await ( a.schedule() | ecor::let_value( [&]( int& v ) {
+                               return b.schedule() | ecor::then( [&v]( int x ) {
+                                              return v + x;
+                                      } );
+                          } ) );
+        done = true;
+}
+
+static task< void > lt_recovers( task_ctx&, int& r, bool& done )
+{
+        r    = co_await ( ecor::just_error( 4 ) | ecor::let_error( []( int& e ) {
+                               return ecor::just( e );
+                          } ) );
+        done = true;
+}
+
+static task< void > lt_child_task( task_ctx& ctx, int& r, bool& done )
+{
+        r    = co_await ( ecor::just( 3 ) | ecor::let_value( [&]( int& v ) {
+                               return lt_double( ctx, v );
+                          } ) );
+        done = true;
+}
+
+/// Registers where each instance lives, so that a test can ask whether one still does without
+/// reading it.
+struct lt_tracked
+{
+        static inline std::set< void const* > live;
+
+        lt_tracked()
+        {
+                live.insert( this );
+        }
+
+        lt_tracked( lt_tracked const& /*o*/ )
+        {
+                live.insert( this );
+        }
+
+        ~lt_tracked()
+        {
+                live.erase( this );
+        }
+};
+
+/// Completes at once; its operation state records whether `arg` still lives when it is destroyed.
+struct lt_checks_arg_sender
+{
+        using sender_concept        = sender_t;
+        using completion_signatures = ecor::completion_signatures< set_value_t() >;
+
+        lt_tracked const* arg;
+        bool*             arg_lived;
+
+        template < receiver R >
+        struct op
+        {
+                using operation_state_concept = operation_state_t;
+
+                R                 r;
+                lt_tracked const* arg;
+                bool*             arg_lived;
+
+                void start() noexcept
+                {
+                        r.set_value();
+                }
+
+                ~op()
+                {
+                        *arg_lived = lt_tracked::live.contains( arg );
+                }
+        };
+
+        template < receiver R >
+        op< R > connect( R r ) &&
+        {
+                return { std::move( r ), arg, arg_lived };
+        }
+};
+
+TEST_CASE( "let_value - the function's sender runs on the value" )
+{
+        wa_log log;
+        auto   op = ( ecor::just( 2 ) | ecor::let_value( []( int& v ) {
+                            return ecor::just( v * 3 );
+                      } ) )
+                        .connect( wa_recv{ &log } );
+        op.start();
+        CHECK( log.value == 6 );
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "let_value - the arguments live until the returned sender completes" )
+{
+        wa_source_t a, b;
+        wa_log      log;
+        int         calls = 0;
+        auto        op    = ( a.schedule() | ecor::let_value( [&]( int& v ) {
+                            ++calls;
+                            return b.schedule() | ecor::then( [&v]( int x ) {
+                                           return v + x;
+                                   } );
+                              } ) )
+                                .connect( wa_recv{ &log } );
+        op.start();
+        a.query_next()->set_value( 2 );
+        CHECK( calls == 1 );
+        CHECK( log.calls() == 0 );
+        b.query_next()->set_value( 5 );
+        CHECK( log.value == 7 );
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "let_value - the arguments outlive the returned sender's operation" )
+{
+        bool arg_lived = false;
+        int  calls     = 0;
+        {
+                auto op = ( ecor::just( lt_tracked{} ) | ecor::let_value( [&]( lt_tracked& a ) {
+                                    return lt_checks_arg_sender{ &a, &arg_lived };
+                            } ) )
+                              .connect( lt_any_recv{ &calls } );
+                op.start();
+                CHECK( calls == 1 );
+        }
+        CHECK( arg_lived );
+        CHECK( lt_tracked::live.empty() );
+}
+
+TEST_CASE( "let_value - the other channels pass through without calling the function" )
+{
+        wa_source_t         a;
+        wa_log              log;
+        inplace_stop_source stop;
+        int                 calls = 0;
+        auto                op    = ( a.schedule() | ecor::let_value( [&]( int& v ) {
+                            ++calls;
+                            return ecor::just( v );
+                                      } ) )
+                                        .connect( wa_recv{ &log, &stop } );
+        op.start();
+
+        SUBCASE( "an error" )
+        {
+                a.query_next()->set_error( 7 );
+                CHECK( log.errors == 1 );
+                CHECK( log.error == 7 );
+        }
+        SUBCASE( "a stop" )
+        {
+                stop.request_stop();
+                CHECK( a.query_next() == nullptr );
+                CHECK( log.stops == 1 );
+        }
+        CHECK( calls == 0 );
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "let_error - the function's sender runs on the error" )
+{
+        wa_source_t a;
+        wa_log      log;
+        int         calls = 0;
+        auto        op    = ( a.schedule() | ecor::let_error( [&]( int& e ) {
+                            ++calls;
+                            return ecor::just( e + 1 );
+                              } ) )
+                                .connect( wa_recv{ &log } );
+        op.start();
+
+        SUBCASE( "an error" )
+        {
+                a.query_next()->set_error( 4 );
+                CHECK( log.value == 5 );
+                CHECK( calls == 1 );
+        }
+        SUBCASE( "a value passes through" )
+        {
+                a.query_next()->set_value( 3 );
+                CHECK( log.value == 3 );
+                CHECK( calls == 0 );
+        }
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "let_stopped - the function's sender runs on the stop" )
+{
+        wa_log log;
+        SUBCASE( "just_stopped" )
+        {
+                auto op = ( ecor::just_stopped() | ecor::let_stopped( [] {
+                                    return ecor::just( 9 );
+                            } ) )
+                              .connect( wa_recv{ &log } );
+                op.start();
+                CHECK( log.value == 9 );
+        }
+        SUBCASE( "a source stopped through the receiver's token" )
+        {
+                wa_source_t         a;
+                inplace_stop_source stop;
+                auto                op = ( a.schedule() | ecor::let_stopped( [] {
+                                    return ecor::just( 9 );
+                                           } ) )
+                                             .connect( wa_recv{ &log, &stop } );
+                op.start();
+                stop.request_stop();
+                CHECK( a.query_next() == nullptr );
+                CHECK( log.value == 9 );
+                CHECK( log.stops == 0 );
+        }
+        SUBCASE( "a value passes through" )
+        {
+                wa_source_t a;
+                auto        op = ( a.schedule() | ecor::let_stopped( [] {
+                                    return ecor::just( 9 );
+                                   } ) )
+                                     .connect( wa_recv{ &log } );
+                op.start();
+                a.query_next()->set_value( 3 );
+                CHECK( log.value == 3 );
+        }
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "let_value - the returned sender's error and stop reach the receiver" )
+{
+        wa_log log;
+        SUBCASE( "an error" )
+        {
+                auto op = ( ecor::just( 1 ) | ecor::let_value( []( int& /*v*/ ) {
+                                    return ecor::just_error( 8 );
+                            } ) )
+                              .connect( wa_recv{ &log } );
+                op.start();
+                CHECK( log.errors == 1 );
+                CHECK( log.error == 8 );
+        }
+        SUBCASE( "a stop" )
+        {
+                auto op = ( ecor::just( 1 ) | ecor::let_value( []( int& /*v*/ ) {
+                                    return ecor::just_stopped();
+                            } ) )
+                              .connect( wa_recv{ &log } );
+                op.start();
+                CHECK( log.stops == 1 );
+        }
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "let_value, let_error, let_stopped - captures live as long as the operation" )
+{
+        auto                 owner = std::make_shared< int >( 5 );
+        std::weak_ptr< int > alive = owner;
+        wa_log               log;
+        auto const           run = [&]( auto s ) {
+                auto op = std::move( s ).connect( wa_recv{ &log } );
+                CHECK( !alive.expired() );
+                op.start();
+                CHECK( log.calls() == 1 );
+                CHECK( !alive.expired() );
+        };
+
+        SUBCASE( "let_value - called" )
+        {
+                run( ecor::just( 1 ) | ecor::let_value( [o = std::move( owner )]( int& /*v*/ ) {
+                             return ecor::just( 2 );
+                     } ) );
+        }
+        SUBCASE( "let_value - no value to be called with" )
+        {
+                run( ecor::just_error( 3 ) | ecor::let_value( [o = std::move( owner )] {
+                             return ecor::just( 2 );
+                     } ) );
+        }
+        SUBCASE( "let_error - no error to be called with" )
+        {
+                run( ecor::just( 1 ) | ecor::let_error( [o = std::move( owner )]( int& /*e*/ ) {
+                             return ecor::just( 2 );
+                     } ) );
+        }
+        SUBCASE( "let_stopped - a predecessor that cannot stop" )
+        {
+                run( ecor::just( 1 ) | ecor::let_stopped( [o = std::move( owner )] {
+                             return ecor::just( 2 );
+                     } ) );
+        }
+        CHECK( alive.expired() );
+}
+
+/// Can be called only as an rvalue.
+struct lt_once
+{
+        auto operator()( int& v ) &&
+        {
+                return ecor::just( v + 1 );
+        }
+
+        auto operator()() &&
+        {
+                return ecor::just( 7 );
+        }
+};
+
+TEST_CASE( "let_value, let_error, let_stopped - the function is called as an rvalue" )
+{
+        wa_log log;
+        SUBCASE( "let_value" )
+        {
+                auto op =
+                    ( ecor::just( 1 ) | ecor::let_value( lt_once{} ) ).connect( wa_recv{ &log } );
+                op.start();
+                CHECK( log.value == 2 );
+        }
+        SUBCASE( "let_error" )
+        {
+                auto op = ( ecor::just_error( 3 ) | ecor::let_error( lt_once{} ) )
+                              .connect( wa_recv{ &log } );
+                op.start();
+                CHECK( log.value == 4 );
+        }
+        SUBCASE( "let_stopped" )
+        {
+                auto op = ( ecor::just_stopped() | ecor::let_stopped( lt_once{} ) )
+                              .connect( wa_recv{ &log } );
+                op.start();
+                CHECK( log.value == 7 );
+        }
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "let_value - a predecessor with no completion on the channel" )
+{
+        auto f = []( int& v ) {
+                return ecor::just( v );
+        };
+        static_assert( std::same_as<
+                       _sender_completions_t<
+                           decltype( ecor::just_error( 3 ) | ecor::let_value( f ) ),
+                           empty_env >,
+                       completion_signatures< set_error_t( int ) > > );
+        static_assert( std::same_as<
+                       _sender_completions_t<
+                           decltype( ecor::just( 1 ) | ecor::let_stopped( [] {
+                                             return ecor::just( 2 );
+                                     } ) ),
+                           empty_env >,
+                       completion_signatures< set_value_t( int ) > > );
+
+        wa_log log;
+        auto   op = ( ecor::just_error( 3 ) | ecor::let_value( f ) ).connect( wa_recv{ &log } );
+        op.start();
+        CHECK( log.errors == 1 );
+        CHECK( log.error == 3 );
+}
+
+TEST_CASE( "let_value - a predecessor that completes in several ways on the channel" )
+{
+        lt_two_values_source_t src;
+        int                    calls = 0;
+        auto                   f     = [&]( auto& v ) {
+                ++calls;
+                if constexpr ( std::same_as< std::remove_cvref_t< decltype( v ) >, int > )
+                        return ecor::just( std::to_string( v ) );
+                else
+                        return ecor::just( v );
+        };
+        static_assert( std::same_as<
+                       _sender_completions_t<
+                           decltype( src.schedule() | ecor::let_value( f ) ),
+                           empty_env >,
+                       completion_signatures< set_value_t( std::string ) > > );
+
+        std::vector< std::string > got;
+        auto op = ( src.schedule() | ecor::let_value( f ) ).connect( lt_str_recv{ &got } );
+        op.start();
+        SUBCASE( "an int" )
+        {
+                src.query_next()->set_value( 4 );
+                CHECK( got == std::vector< std::string >{ "4" } );
+        }
+        SUBCASE( "a string" )
+        {
+                src.query_next()->set_value( std::string( "s" ) );
+                CHECK( got == std::vector< std::string >{ "s" } );
+        }
+        CHECK( calls == 1 );
+}
+
+TEST_CASE( "let_value - completion signatures" )
+{
+        wa_source_t a;
+        auto        to_string = []( int& v ) {
+                return ecor::just( std::to_string( v ) );
+        };
+        static_assert( std::same_as<
+                       _sender_completions_t<
+                           decltype( ecor::just( 1 ) | ecor::let_value( to_string ) ),
+                           empty_env >,
+                       completion_signatures< set_value_t( std::string ) > > );
+        auto fail = []( int& /*v*/ ) {
+                return ecor::just_error( std::string() );
+        };
+        static_assert( std::same_as<
+                       _sender_completions_t<
+                           decltype( a.schedule() | ecor::let_value( fail ) ),
+                           stop_token_env< inplace_stop_token > >,
+                       completion_signatures<
+                           set_error_t( int ),
+                           set_stopped_t(),
+                           set_error_t( std::string ) > > );
+        static_assert( std::same_as<
+                       _sender_completions_t<
+                           decltype( so_cref_sender{} | ecor::let_value( []( int& v ) {
+                                             return ecor::just( v );
+                                     } ) ),
+                           empty_env >,
+                       completion_signatures< set_value_t( int ) > > );
+        static_assert( std::same_as<
+                       decltype( ecor::just( 1 ) | ecor::let_value( to_string ) ),
+                       decltype( ecor::let_value( ecor::just( 1 ), to_string ) ) > );
+}
+
+TEST_CASE( "let_value - stored arguments are destroyed with the operation" )
+{
+        wa_counted::alive = 0;
+        wa_counted_source_t a;
+        wa_source_t         b;
+        int                 calls = 0;
+        SUBCASE( "before the returned sender completed" )
+        {
+                {
+                        auto op = ( a.schedule() | ecor::let_value( [&]( wa_counted& /*c*/ ) {
+                                            return b.schedule();
+                                    } ) )
+                                      .connect( lt_any_recv{ &calls } );
+                        op.start();
+                        a.query_next()->set_value( wa_counted{ 5 } );
+                        CHECK( wa_counted::alive == 1 );
+                }
+                CHECK( wa_counted::alive == 0 );
+                CHECK( calls == 0 );
+        }
+        SUBCASE( "after it completed" )
+        {
+                {
+                        auto op = ( a.schedule() | ecor::let_value( [&]( wa_counted& /*c*/ ) {
+                                            return b.schedule();
+                                    } ) )
+                                      .connect( lt_any_recv{ &calls } );
+                        op.start();
+                        a.query_next()->set_value( wa_counted{ 5 } );
+                        b.query_next()->set_value( 1 );
+                        CHECK( calls == 1 );
+                }
+                CHECK( wa_counted::alive == 0 );
+        }
+}
+
+TEST_CASE( "let_value - a move-only value" )
+{
+        std::unique_ptr< int > got;
+        auto op = ( ecor::just( std::make_unique< int >( 4 ) ) | ecor::let_value( []( auto& p ) {
+                            return ecor::just( std::move( p ) );
+                    } ) )
+                      .connect( lt_ptr_recv{ &got } );
+        op.start();
+        REQUIRE( got );
+        CHECK( *got == 4 );
+}
+
+TEST_CASE( "let_value - a stop requested before start()" )
+{
+        wa_source_t         a;
+        wa_log              log;
+        inplace_stop_source stop;
+        stop.request_stop();
+
+        SUBCASE( "let_value completes stopped" )
+        {
+                auto op = ( a.schedule() | ecor::let_value( []( int& v ) {
+                                    return ecor::just( v );
+                            } ) )
+                              .connect( wa_recv{ &log, &stop } );
+                op.start();
+                CHECK( a.query_next() == nullptr );
+                CHECK( log.stops == 1 );
+        }
+        SUBCASE( "let_stopped turns the stop into a value" )
+        {
+                auto op = ( a.schedule() | ecor::let_stopped( [] {
+                                    return ecor::just( 9 );
+                            } ) )
+                              .connect( wa_recv{ &log, &stop } );
+                op.start();
+                CHECK( a.query_next() == nullptr );
+                CHECK( log.value == 9 );
+        }
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "let_value - a stop while the returned sender runs" )
+{
+        nd_mem              mem;
+        wa_queue_t          q{ mem };
+        wa_source_t         a, b;
+        wa_log              log;
+        inplace_stop_source stop;
+
+        SUBCASE( "polled" )
+        {
+                auto op = ( a.schedule() | ecor::let_value( [&]( int& /*v*/ ) {
+                                    return b.schedule();
+                            } ) )
+                              .connect( wa_recv{ &log, &stop } );
+                op.start();
+                a.query_next()->set_value( 2 );
+                stop.request_stop();
+                CHECK( b.query_next() == nullptr );
+        }
+        SUBCASE( "inside the stop callback" )
+        {
+                auto op = ( a.schedule() | ecor::let_value( [&]( int& /*v*/ ) {
+                                    return q.pop_value();
+                            } ) )
+                              .connect( wa_recv{ &log, &stop } );
+                op.start();
+                a.query_next()->set_value( 2 );
+                stop.request_stop();
+        }
+        CHECK( log.stops == 1 );
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE(
+    "let_value, let_error, let_stopped - a receiver may destroy the operation in its completion" )
+{
+        nd_mem                     mem;
+        wa_queue_t                 q{ mem };
+        wa_source_t                a;
+        std::vector< std::string > log;
+        op_slot                    slot;
+        inplace_stop_source        stop;
+        auto                       same = []( int& v ) {
+                return ecor::just( v );
+        };
+
+        SUBCASE( "the value" )
+        {
+                slot.emplace_from( [&] {
+                            return ( a.schedule() | ecor::let_value( same ) )
+                                .connect( self_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                a.query_next()->set_value( 1 );
+                CHECK( log == std::vector< std::string >{ "value" } );
+        }
+        SUBCASE( "an error passed through" )
+        {
+                slot.emplace_from( [&] {
+                            return ( a.schedule() | ecor::let_value( same ) )
+                                .connect( self_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                a.query_next()->set_error( 3 );
+                CHECK( log == std::vector< std::string >{ "error" } );
+        }
+        SUBCASE( "inside start()" )
+        {
+                slot.emplace_from( [&] {
+                            return ( ecor::just( 1 ) | ecor::let_value( same ) )
+                                .connect( self_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                CHECK( log == std::vector< std::string >{ "value" } );
+        }
+        SUBCASE( "a stop through the returned sender's callback" )
+        {
+                slot.emplace_from( [&] {
+                            return ( a.schedule() | ecor::let_value( [&]( int& /*v*/ ) {
+                                             return q.pop_value();
+                                     } ) )
+                                .connect( self_destroying_recv{ &log, &slot, stop.get_token() } );
+                    } )
+                    .start();
+                a.query_next()->set_value( 1 );
+                stop.request_stop();
+                CHECK( log == std::vector< std::string >{ "stopped" } );
+        }
+        SUBCASE( "let_error - the error" )
+        {
+                slot.emplace_from( [&] {
+                            return ( a.schedule() | ecor::let_error( same ) )
+                                .connect( self_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                a.query_next()->set_error( 3 );
+                CHECK( log == std::vector< std::string >{ "value" } );
+        }
+        SUBCASE( "let_error - a value passed through" )
+        {
+                slot.emplace_from( [&] {
+                            return ( a.schedule() | ecor::let_error( same ) )
+                                .connect( self_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                a.query_next()->set_value( 1 );
+                CHECK( log == std::vector< std::string >{ "value" } );
+        }
+        SUBCASE( "let_error - a stop passed through" )
+        {
+                slot.emplace_from( [&] {
+                            return ( a.schedule() | ecor::let_error( same ) )
+                                .connect( self_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                a.query_next()->set_stopped();
+                CHECK( log == std::vector< std::string >{ "stopped" } );
+        }
+        SUBCASE( "let_error - inside start()" )
+        {
+                slot.emplace_from( [&] {
+                            return ( ecor::just_error( 3 ) | ecor::let_error( same ) )
+                                .connect( self_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                CHECK( log == std::vector< std::string >{ "value" } );
+        }
+        SUBCASE( "let_stopped - a stop" )
+        {
+                slot.emplace_from( [&] {
+                            return ( a.schedule() | ecor::let_stopped( [] {
+                                             return ecor::just( 9 );
+                                     } ) )
+                                .connect( self_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                a.query_next()->set_stopped();
+                CHECK( log == std::vector< std::string >{ "value" } );
+        }
+        SUBCASE( "let_stopped - a value passed through" )
+        {
+                slot.emplace_from( [&] {
+                            return ( a.schedule() | ecor::let_stopped( [] {
+                                             return ecor::just( 9 );
+                                     } ) )
+                                .connect( self_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                a.query_next()->set_value( 1 );
+                CHECK( log == std::vector< std::string >{ "value" } );
+        }
+        SUBCASE( "let_stopped - an error passed through" )
+        {
+                slot.emplace_from( [&] {
+                            return ( a.schedule() | ecor::let_stopped( [] {
+                                             return ecor::just( 9 );
+                                     } ) )
+                                .connect( self_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                a.query_next()->set_error( 3 );
+                CHECK( log == std::vector< std::string >{ "error" } );
+        }
+        SUBCASE( "a function that is never called" )
+        {
+                slot.emplace_from( [&] {
+                            return ( ecor::just_error( 3 ) | ecor::let_value( same ) )
+                                .connect( self_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                CHECK( log == std::vector< std::string >{ "error" } );
+        }
+        SUBCASE( "the predecessor completes stopped inside its own stop callback" )
+        {
+                slot.emplace_from( [&] {
+                            return ( q.pop_value() | ecor::let_stopped( [] {
+                                             return ecor::just( 9 );
+                                     } ) )
+                                .connect( self_destroying_recv{ &log, &slot, stop.get_token() } );
+                    } )
+                    .start();
+                stop.request_stop();
+                CHECK( log == std::vector< std::string >{ "value" } );
+        }
+        CHECK( slot.untouched() );
+}
+
+TEST_CASE( "let_value - co_await in a task" )
+{
+        nd_mem           mem;
+        task_ctx         ctx{ mem };
+        wa_task_source_t a, b;
+        int              r    = 0;
+        bool             done = false;
+
+        auto op = lt_awaits( ctx, a, b, r, done ).connect( _dummy_receiver{} );
+        op.start();
+        ctx.core.run_once();
+        CHECK( !a.empty() );
+        a.query_next()->set_value( 2 );
+        CHECK( !b.empty() );
+        CHECK_FALSE( done );
+        b.query_next()->set_value( 3 );
+        CHECK_FALSE( done );
+        ctx.core.run_once();
+        CHECK( done );
+        CHECK( r == 5 );
+}
+
+TEST_CASE( "let_error - a task recovers an error into a value" )
+{
+        nd_mem   mem;
+        task_ctx ctx{ mem };
+        int      r    = 0;
+        bool     done = false;
+
+        auto op = lt_recovers( ctx, r, done ).connect( _dummy_receiver{} );
+        op.start();
+        ctx.core.run_once();
+        ctx.core.run_once();
+        CHECK( done );
+        CHECK( r == 4 );
+}
+
+TEST_CASE( "let_value - the function returns a child task" )
+{
+        nd_mem   mem;
+        task_ctx ctx{ mem };
+        int      r    = 0;
+        bool     done = false;
+
+        auto op = lt_child_task( ctx, r, done ).connect( _dummy_receiver{} );
+        op.start();
+        while ( ctx.core.run_once() ) {
+        }
+        CHECK( done );
+        CHECK( r == 6 );
+}
+
+TEST_CASE( "let_value - a task predecessor that finishes with co_return" )
+{
+        poison_mem                 mem;
+        task_ctx                   ctx{ mem };
+        std::vector< std::string > log;
+        op_slot                    slot;
+        slot.emplace_from( [&] {
+                    return ( tc_returns_int< task_default_cfg >( ctx, log ) |
+                             ecor::let_value( []( int& v ) {
+                                     return ecor::just( v );
+                             } ) )
+                        .connect( self_destroying_recv{ &log, &slot } );
+            } )
+            .start();
+        ctx.core.run_once();
+        CHECK( log == std::vector< std::string >{ "local", "value" } );
+        CHECK( slot.untouched() );
+        CHECK( mem.all_freed() );
+        CHECK( mem.freed_untouched() );
+}
 
 TEST_CASE( "_task_cfg_shared_await_suspend - false unless the configuration sets it" )
 {
@@ -10840,6 +12971,26 @@ TEST_CASE( "_manual_slot - a trivial type that can be assigned has no flag" )
         _manual_slot< ms_immovable > im;
         im.emplace( 3 );
         CHECK( im->v == 3 );
+}
+
+TEST_CASE( "_value_completion - how many value completions there are, and the only one's values" )
+{
+        using err_t  = set_error_t( task_error );
+        using none   = _value_completion< completion_signatures< err_t, set_stopped_t() > >;
+        using empty  = _value_completion< completion_signatures< set_value_t(), err_t > >;
+        using single = _value_completion<
+            completion_signatures< err_t, set_value_t( int, std::string& ), set_stopped_t() > >;
+        using several =
+            _value_completion< completion_signatures< set_value_t( int ), set_value_t( float ) > >;
+
+        CHECK( none::count == 0 );
+        CHECK( empty::count == 1 );
+        CHECK( single::count == 1 );
+        CHECK( several::count == 2 );
+        CHECK( std::same_as< none::values_tuple, std::tuple<> > );
+        CHECK( std::same_as< empty::values_tuple, std::tuple<> > );
+        CHECK( std::same_as< single::values_tuple, std::tuple< int, std::string& > > );
+        CHECK( std::same_as< several::values_tuple, std::tuple<> > );
 }
 
 /// Its constructor accepts anything, but compiles only for an `int`.

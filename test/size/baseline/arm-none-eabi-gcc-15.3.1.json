@@ -3,6 +3,150 @@
  "cpu": "cortex-m4",
  "tier": "full",
  "results": {
+  "algo/algo=bare,operands=1,uses=1": [
+   706,
+   0
+  ],
+  "algo/algo=bare,operands=1,uses=1,cfg=owning": [
+   768,
+   0
+  ],
+  "algo/algo=bare,operands=1,uses=4": [
+   886,
+   0
+  ],
+  "algo/algo=bare,operands=1,uses=4,cfg=owning": [
+   920,
+   0
+  ],
+  "algo/algo=just_stopped,operands=1,uses=1": [
+   774,
+   0
+  ],
+  "algo/algo=just_stopped,operands=1,uses=1,cfg=owning": [
+   850,
+   0
+  ],
+  "algo/algo=just_stopped,operands=1,uses=4": [
+   1122,
+   0
+  ],
+  "algo/algo=just_stopped,operands=1,uses=4,cfg=owning": [
+   1098,
+   0
+  ],
+  "algo/algo=let_error,operands=1,uses=1": [
+   788,
+   0
+  ],
+  "algo/algo=let_error,operands=1,uses=1,cfg=owning": [
+   854,
+   0
+  ],
+  "algo/algo=let_error,operands=1,uses=4": [
+   1376,
+   0
+  ],
+  "algo/algo=let_error,operands=1,uses=4,cfg=owning": [
+   1460,
+   0
+  ],
+  "algo/algo=let_stopped,operands=1,uses=1": [
+   794,
+   0
+  ],
+  "algo/algo=let_stopped,operands=1,uses=1,cfg=owning": [
+   858,
+   0
+  ],
+  "algo/algo=let_stopped,operands=1,uses=4": [
+   1386,
+   0
+  ],
+  "algo/algo=let_stopped,operands=1,uses=4,cfg=owning": [
+   1482,
+   0
+  ],
+  "algo/algo=let_value,operands=1,uses=1": [
+   810,
+   0
+  ],
+  "algo/algo=let_value,operands=1,uses=1,cfg=owning": [
+   888,
+   0
+  ],
+  "algo/algo=let_value,operands=1,uses=4": [
+   1420,
+   0
+  ],
+  "algo/algo=let_value,operands=1,uses=4,cfg=owning": [
+   1540,
+   0
+  ],
+  "algo/algo=stopped_as_optional,operands=1,uses=1": [
+   792,
+   0
+  ],
+  "algo/algo=stopped_as_optional,operands=1,uses=1,cfg=owning": [
+   846,
+   0
+  ],
+  "algo/algo=stopped_as_optional,operands=1,uses=4": [
+   1012,
+   0
+  ],
+  "algo/algo=stopped_as_optional,operands=1,uses=4,cfg=owning": [
+   1074,
+   0
+  ],
+  "algo/algo=when_all,operands=2,uses=1": [
+   1046,
+   0
+  ],
+  "algo/algo=when_all,operands=2,uses=1,cfg=owning": [
+   1108,
+   0
+  ],
+  "algo/algo=when_all,operands=2,uses=4": [
+   1248,
+   0
+  ],
+  "algo/algo=when_all,operands=2,uses=4,cfg=owning": [
+   1304,
+   0
+  ],
+  "algo/algo=when_all,operands=4,uses=1": [
+   1166,
+   0
+  ],
+  "algo/algo=when_all,operands=4,uses=1,cfg=owning": [
+   1228,
+   0
+  ],
+  "algo/algo=when_all,operands=4,uses=4": [
+   1432,
+   0
+  ],
+  "algo/algo=when_all,operands=4,uses=4,cfg=owning": [
+   1488,
+   0
+  ],
+  "algo/algo=when_all,operands=8,uses=1": [
+   1444,
+   0
+  ],
+  "algo/algo=when_all,operands=8,uses=1,cfg=owning": [
+   1488,
+   0
+  ],
+  "algo/algo=when_all,operands=8,uses=4": [
+   1862,
+   0
+  ],
+  "algo/algo=when_all,operands=8,uses=4,cfg=owning": [
+   1884,
+   0
+  ],
   "arena/arenas=1,mems=1,objs=1": [
    876,
    0
