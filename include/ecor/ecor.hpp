@@ -1387,6 +1387,50 @@ concept sender = _enable_sender< std::remove_cvref_t< T > > &&
                  } && std::move_constructible< std::remove_cvref_t< T > > &&
                  std::constructible_from< std::remove_cvref_t< T >, T >;
 
+/// P2300's base class for a sender adaptor that is still waiting for its sender. A class `D`
+/// derived from `sender_adaptor_closure< D >` is called with a sender and returns a sender; it
+/// then works with `|`: `s | d` calls a copy of `d`, as an rvalue, with `s`, and `d | e` is an
+/// adaptor whose `s | ( d | e )` is `s | d | e`.
+template < typename D >
+struct sender_adaptor_closure
+{
+};
+
+template < typename T >
+concept _adaptor_closure = !sender< T > && std::derived_from<
+                                               std::remove_cvref_t< T >,
+                                               sender_adaptor_closure< std::remove_cvref_t< T > > >;
+
+/// `First` and then `Second`, as one adaptor.
+template < typename First, typename Second >
+struct _composed_closure : sender_adaptor_closure< _composed_closure< First, Second > >
+{
+        First  _first;
+        Second _second;
+
+        template < typename Self, sender S >
+        ECOR_FORCE_INLINE auto operator()( this Self&& self, S&& s )
+            -> decltype( ( (Self&&) self )._second( ( (Self&&) self )._first( (S&&) s ) ) )
+        {
+                return ( (Self&&) self )._second( ( (Self&&) self )._first( (S&&) s ) );
+        }
+};
+
+/// Takes both by value: a reference would keep each temporary of a pipe in the frame of the
+/// coroutine that awaits it.
+template < sender S, _adaptor_closure C >
+        requires std::invocable< C, S >
+ECOR_FORCE_INLINE auto operator|( S s, C c )
+{
+        return std::move( c )( std::move( s ) );
+}
+
+template < _adaptor_closure C1, _adaptor_closure C2 >
+constexpr auto operator|( C1 c1, C2 c2 )
+{
+        return _composed_closure< C1, C2 >{ {}, std::move( c1 ), std::move( c2 ) };
+}
+
 /// Concept for receivers, requires that the member type receiver_concept derives from receiver_t,
 /// has a get_env member function that returns a queryable type, and is move constructible and
 /// constructible from itself.
@@ -5711,7 +5755,7 @@ private:
 /// resulting set_value completion of the transformed sender will have a single argument of type
 /// std::variant of the original value types.
 ///
-inline constexpr struct as_variant_t
+inline constexpr struct as_variant_t : sender_adaptor_closure< as_variant_t >
 {
         template < sender S >
         auto operator()( S s ) const
@@ -5720,13 +5764,6 @@ inline constexpr struct as_variant_t
         }
 
 } as_variant{};
-
-/// Operator| overload for as_variant CPO. This allows using the pipe syntax to apply the as_variant
-/// transformation to a sender.
-auto operator|( auto s, as_variant_t /*tag*/ )
-{
-        return as_variant( std::move( s ) );
-}
 
 /// -------------------------------------------------------------------------------
 
@@ -5793,7 +5830,7 @@ private:
 
 /// CPO for transforming a sender to convert all its set_error completions into set_value
 /// completions.
-inline constexpr struct err_to_val_t
+inline constexpr struct err_to_val_t : sender_adaptor_closure< err_to_val_t >
 {
         template < sender S >
         auto operator()( S s ) const
@@ -5802,13 +5839,6 @@ inline constexpr struct err_to_val_t
         }
 
 } err_to_val{};
-
-/// Operator| overload for err_to_val CPO. This allows using the pipe syntax to apply the err_to_val
-/// transformation to a sender.
-auto operator|( auto s, err_to_val_t /*tag*/ )
-{
-        return err_to_val( std::move( s ) );
-}
 
 /// -------------------------------------------------------------------------------
 
@@ -5893,22 +5923,15 @@ struct _sink_err
 /// does not have any set_value completions, or it has only one set_value completion with no
 /// arguments.
 ///
-inline constexpr struct sink_err_t
+inline constexpr struct sink_err_t : sender_adaptor_closure< sink_err_t >
 {
-
-        auto operator()( sender auto s ) const noexcept
+        template < sender S >
+        auto operator()( S s ) const noexcept
         {
-                return _sink_err{ std::move( s ) };
+                return _sink_err< S >{ std::move( s ) };
         }
 
 } sink_err{};
-
-/// Operator| overload for sink_err CPO. This allows using the pipe syntax to apply the sink_err
-/// transformation to a sender.
-auto operator|( sender auto s, sink_err_t /*tag*/ ) noexcept
-{
-        return _sink_err{ std::move( s ) };
-}
 
 /// -------------------------------------------------------------------------------
 
@@ -5998,18 +6021,19 @@ struct _then
         F _f;
 };
 
-/// Closure type returned by then(f) — can be used with the pipe operator.
+/// The adaptor `then( f )` returns.
 template < typename F >
-struct _then_closure
+struct _then_closure : sender_adaptor_closure< _then_closure< F > >
 {
         F _f;
-};
 
-template < sender S, typename F >
-auto operator|( S s, _then_closure< F > c )
-{
-        return _then< S, F >{ std::move( s ), std::move( c._f ) };
-}
+        template < typename Self, sender S >
+        ECOR_FORCE_INLINE auto operator()( this Self&& self, S&& s )
+        {
+                using result_t = _then< std::remove_cvref_t< S >, F >;
+                return result_t{ (S&&) s, ( (Self&&) self )._f };
+        }
+};
 
 /// CPO for applying a callable transformation to each set_value signal. Errors and stopped
 /// signals pass through unchanged. The callable is invoked with the value arguments of each
@@ -6019,9 +6043,9 @@ auto operator|( S s, _then_closure< F > c )
 inline constexpr struct then_t
 {
         template < typename F >
-        auto operator()( F f ) const
+        constexpr auto operator()( F f ) const
         {
-                return _then_closure< F >{ std::move( f ) };
+                return _then_closure< F >{ {}, std::move( f ) };
         }
 
         template < sender S, typename F >
@@ -6356,25 +6380,27 @@ struct _let_sender
         F _f;
 };
 
+/// The adaptor that `let_value( f )`, `let_error( f )` or `let_stopped( f )` returns.
 template < typename Tag, typename F >
-struct _let_closure
+struct _let_closure : sender_adaptor_closure< _let_closure< Tag, F > >
 {
         F _f;
-};
 
-template < sender S, typename Tag, typename F >
-auto operator|( S s, _let_closure< Tag, F > c )
-{
-        return _let_sender< Tag, S, F >{ std::move( s ), std::move( c._f ) };
-}
+        template < typename Self, sender S >
+        ECOR_FORCE_INLINE auto operator()( this Self&& self, S&& s )
+        {
+                using result_t = _let_sender< Tag, std::remove_cvref_t< S >, F >;
+                return result_t{ (S&&) s, ( (Self&&) self )._f };
+        }
+};
 
 template < typename Tag >
 struct _let_t
 {
         template < typename F >
-        auto operator()( F f ) const
+        constexpr auto operator()( F f ) const
         {
-                return _let_closure< Tag, F >{ std::move( f ) };
+                return _let_closure< Tag, F >{ {}, std::move( f ) };
         }
 
         template < sender S, typename F >
@@ -6495,7 +6521,7 @@ struct _unstoppable
 
 /// CPO wrapping a sender in `_unstoppable`, P2300's `unstoppable`: the sender runs to its own
 /// completion whatever stop the awaiting task or receiver requests.
-inline constexpr struct unstoppable_t
+inline constexpr struct unstoppable_t : sender_adaptor_closure< unstoppable_t >
 {
         template < sender S >
         auto operator()( S s ) const
@@ -6504,11 +6530,6 @@ inline constexpr struct unstoppable_t
         }
 
 } unstoppable{};
-
-auto operator|( sender auto s, unstoppable_t /*tag*/ )
-{
-        return unstoppable( std::move( s ) );
-}
 
 /// Turns the one value `T` of `S` into `std::optional< T >`, and a stop of `S` into an empty
 /// optional; errors pass through. `S` sees the receiver's environment unchanged.
@@ -6579,7 +6600,7 @@ struct _stopped_as_optional
 
 /// CPO wrapping a sender in `_stopped_as_optional`, P2300's `stopped_as_optional`: a task can catch
 /// a stop as an empty optional, clean up, and end stopped with `co_await ecor::just_stopped()`.
-inline constexpr struct stopped_as_optional_t
+inline constexpr struct stopped_as_optional_t : sender_adaptor_closure< stopped_as_optional_t >
 {
         template < sender S >
         auto operator()( S s ) const
@@ -6588,11 +6609,6 @@ inline constexpr struct stopped_as_optional_t
         }
 
 } stopped_as_optional{};
-
-auto operator|( sender auto s, stopped_as_optional_t /*tag*/ )
-{
-        return stopped_as_optional( std::move( s ) );
-}
 
 /// -------------------------------------------------------------------------------
 

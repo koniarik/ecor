@@ -605,6 +605,22 @@ nothing with one; out of line, +14 (`doc/plans/whenany.md`). Against the nested 
 smaller at eight operands (−140 to −992) and on a plain receiver from four (−20, −114), larger in a
 task up to four (+128 to +522).
 
+### A pipe of senders: operands by value, calls forced inline, the result type named
+
+Three spellings decide what `s | then( f ) | then( g )` costs in a `co_await`, measured with three
+`then`s:
+
+- `operator|` takes both operands by value. By reference, every temporary of the pipe lives to the
+  end of the `co_await`, so GCC puts it into the coroutine frame: 224 → 296 bytes with empty
+  functions, 480 → 696 with 32-byte ones. clang 22 drops them either way.
+- The call operators of `_then_closure`, `_let_closure` and `_composed_closure`, and the `operator|`
+  that takes a sender, are `ECOR_FORCE_INLINE`. That changes nothing at `-Os` and saves 64 bytes for
+  one pipe and 248 for four at `-Og`, which otherwise calls through every layer. Marking the
+  adaptors without arguments as well saves nothing more.
+- The closure names its result, `using result_t = _then< S, F >; return result_t{ ... };`.
+  `return _then< S, F >{ ... };` in a template builds the same type, but Arm GCC 15 then copies the
+  sender through the stack once more per stage: +32 for one pipe, +132 for four at `-Os`.
+
 ### Key an awaitable on the promise's configuration-level base
 
 `_task_awaitable_base< PromiseType, V >` and its `_receiver` were keyed on the awaiting

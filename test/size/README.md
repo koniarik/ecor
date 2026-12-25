@@ -28,7 +28,7 @@ Each module in `scenarios/` is a family with its dimensions in its docstring:
 | `awaited` | one coroutine awaiting 1 to 8 sources or child tasks of one or of distinct value types |
 | `co_await` | one `co_await` of each kind of awaitable, as the slope between 8 and 16 awaits |
 | `or` | chains `a \|\| b \|\| ...` of 1 to 8 operands, of one sender type and of four, awaited or connected |
-| `algo` | `when_all` of 2 to 8 operands, the three `let` adaptors, `stopped_as_optional` and `just_stopped`, awaited in a task |
+| `algo` | one or three `then`s, `when_all` of 2 to 8 operands, the three `let` adaptors, `stopped_as_optional` and `just_stopped`, awaited in a task |
 | `source` | `ll_source` and `seq_source` count, stop polling, draining, awaiting |
 | `holder` | holders per program, factory type, distinct coroutine bodies, stopping |
 | `arena` | arenas, distinct memory resource types, object types |

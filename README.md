@@ -1141,6 +1141,47 @@ ecor::task<void> ask(ecor::task_ctx& ctx, replies& reply) {
 > `ecor::wait_until_stopped` is different: it waits for a stop request and then completes with a
 > value.
 
+### Combine Adaptors Before They Have a Sender
+
+Adaptors also combine with `|` on their own. The result is an adaptor that can be named and used
+on several senders; `s | (a | b)` has the same type as `s | a | b`. `s | a` can also be written
+as `a(s)`.
+
+```cpp
+using readings = ecor::ll_source<
+    ecor::unit, ecor::set_value_t(int), ecor::set_error_t(int), ecor::set_stopped_t()>;
+
+ecor::task<void> read_two(ecor::task_ctx& ctx, readings& left, readings& right) {
+    auto or_zero = ecor::let_error([](int&) { return ecor::just(0); })
+                 | ecor::let_stopped([] { return ecor::just(0); });
+
+    int l = co_await (left.schedule() | or_zero);
+    int r = co_await (right.schedule() | or_zero);
+    (void) l;
+    (void) r;
+}
+```
+
+To give your own adaptor the same syntax, derive it from P2300's `ecor::sender_adaptor_closure`
+and make it callable with a sender:
+
+```cpp
+struct doubled_t : ecor::sender_adaptor_closure<doubled_t> {
+    template <ecor::sender S>
+    auto operator()(S s) const {
+        return ecor::then(std::move(s), [](int v) { return 2 * v; });
+    }
+};
+inline constexpr doubled_t doubled{};
+
+using samples = ecor::ll_source<ecor::unit, ecor::set_value_t(int)>;
+
+ecor::task<void> read_doubled(ecor::task_ctx& ctx, samples& source) {
+    int v = co_await (source.schedule() | doubled);
+    (void) v;
+}
+```
+
 ## Custom Senders
 
 Writing a sender from scratch requires a `sender` struct, an op-state struct, and a `connect`

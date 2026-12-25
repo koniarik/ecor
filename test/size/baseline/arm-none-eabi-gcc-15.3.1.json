@@ -36,7 +36,7 @@
    0
   ],
   "algo/algo=let_error,operands=1,uses=1": [
-   788,
+   784,
    0
   ],
   "algo/algo=let_error,operands=1,uses=1,cfg=owning": [
@@ -44,15 +44,15 @@
    0
   ],
   "algo/algo=let_error,operands=1,uses=4": [
-   1376,
+   1364,
    0
   ],
   "algo/algo=let_error,operands=1,uses=4,cfg=owning": [
-   1460,
+   1448,
    0
   ],
   "algo/algo=let_stopped,operands=1,uses=1": [
-   794,
+   790,
    0
   ],
   "algo/algo=let_stopped,operands=1,uses=1,cfg=owning": [
@@ -60,15 +60,15 @@
    0
   ],
   "algo/algo=let_stopped,operands=1,uses=4": [
-   1386,
+   1370,
    0
   ],
   "algo/algo=let_stopped,operands=1,uses=4,cfg=owning": [
-   1482,
+   1458,
    0
   ],
   "algo/algo=let_value,operands=1,uses=1": [
-   810,
+   806,
    0
   ],
   "algo/algo=let_value,operands=1,uses=1,cfg=owning": [
@@ -76,11 +76,11 @@
    0
   ],
   "algo/algo=let_value,operands=1,uses=4": [
-   1420,
+   1408,
    0
   ],
   "algo/algo=let_value,operands=1,uses=4,cfg=owning": [
-   1540,
+   1528,
    0
   ],
   "algo/algo=stopped_as_optional,operands=1,uses=1": [
@@ -97,6 +97,38 @@
   ],
   "algo/algo=stopped_as_optional,operands=1,uses=4,cfg=owning": [
    1074,
+   0
+  ],
+  "algo/algo=then,operands=1,uses=1": [
+   714,
+   0
+  ],
+  "algo/algo=then,operands=1,uses=1,cfg=owning": [
+   776,
+   0
+  ],
+  "algo/algo=then,operands=1,uses=4": [
+   996,
+   0
+  ],
+  "algo/algo=then,operands=1,uses=4,cfg=owning": [
+   1100,
+   0
+  ],
+  "algo/algo=then,operands=3,uses=1": [
+   770,
+   0
+  ],
+  "algo/algo=then,operands=3,uses=1,cfg=owning": [
+   832,
+   0
+  ],
+  "algo/algo=then,operands=3,uses=4": [
+   1232,
+   0
+  ],
+  "algo/algo=then,operands=3,uses=4,cfg=owning": [
+   1320,
    0
   ],
   "algo/algo=when_all,operands=2,uses=1": [

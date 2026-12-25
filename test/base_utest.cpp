@@ -13904,6 +13904,282 @@ namespace
         };
 }  // namespace
 
+/// An adaptor written against the public base class only.
+struct ac_twice : sender_adaptor_closure< ac_twice >
+{
+        template < sender S >
+        auto operator()( S s ) const
+        {
+                return ecor::then( std::move( s ), []( int v ) {
+                        return 2 * v;
+                } );
+        }
+};
+
+struct ac_add
+{
+        int by;
+
+        int operator()( int v ) const
+        {
+                return v + by;
+        }
+};
+
+template < typename L, typename R >
+concept ac_pipeable = requires( L l, R r ) { std::move( l ) | std::move( r ); };
+
+TEST_CASE( "sender_adaptor_closure - combining adaptors changes no type" )
+{
+        auto     s = ecor::just( 1 );
+        auto     a = ecor::then( ac_add{ 1 } );
+        auto     b = ecor::then( []( int v ) {
+                return static_cast< long >( v );
+        } );
+        ac_twice t;
+
+        static_assert( std::same_as< decltype( a( s ) ), decltype( s | a ) > );
+        static_assert( std::same_as< decltype( s | a ), decltype( ecor::then( s, ac_add{} ) ) > );
+        static_assert( std::same_as< decltype( s | ( a | b ) ), decltype( s | a | b ) > );
+        static_assert( std::same_as< decltype( s | ( a | t | b ) ), decltype( s | a | t | b ) > );
+        static_assert(
+            std::same_as< decltype( s | ( a | ( t | b ) ) ), decltype( s | a | t | b ) > );
+
+        static_assert( !sender< decltype( a ) > );
+        static_assert( !sender< decltype( a | b ) > );
+        static_assert( ac_pipeable< decltype( s ), decltype( a ) > );
+        static_assert( ac_pipeable< decltype( a ), decltype( b ) > );
+        static_assert( !ac_pipeable< int, decltype( a ) > );
+        static_assert( !ac_pipeable< decltype( a ), int > );
+        static_assert( !ac_pipeable< decltype( a ), decltype( s ) > );
+}
+
+template < typename S, typename C >
+concept ac_same_either_way = std::same_as<
+    decltype( std::declval< C >()( std::declval< S >() ) ),
+    decltype( std::declval< S >() | std::declval< C >() ) >;
+
+TEST_CASE( "sender_adaptor_closure - every adaptor can be called, piped and combined" )
+{
+        using sender_t = decltype( std::declval< wa_source_t& >().schedule() );
+        auto f         = []( auto&... ) {
+                return ecor::just( 1 );
+        };
+        auto check = []< typename C >( C const& ) {
+                using then_t = decltype( ecor::then( ac_add{} ) );
+                static_assert( !sender< C > );
+                static_assert( ac_same_either_way< sender_t, C > );
+                static_assert( ac_pipeable< C, then_t > );
+                static_assert( ac_pipeable< then_t, C > );
+                static_assert(
+                    std::same_as<
+                        decltype( std::declval< sender_t >() | ( std::declval< then_t >() | std::declval< C >() ) ),
+                        decltype( std::declval< sender_t >() | std::declval< then_t >() | std::declval< C >() ) > );
+        };
+        check( ecor::then( ac_add{} ) );
+        check( ecor::let_value( f ) );
+        check( ecor::let_error( f ) );
+        check( ecor::let_stopped( f ) );
+        check( ecor::as_variant );
+        check( ecor::err_to_val );
+        check( ecor::sink_err );
+        check( ecor::unstoppable );
+        check( ecor::stopped_as_optional );
+}
+
+TEST_CASE( "sender_adaptor_closure - a combined recovery handles each completion once" )
+{
+        wa_source_t src;
+        wa_log      log;
+        auto const  recover = ecor::let_error( []( int& e ) {
+                                     return ecor::just( 100 + e );
+                              } ) |
+                              ecor::let_stopped( [] {
+                                     return ecor::just( 200 );
+                              } ) |
+                              ecor::unstoppable;
+        auto        op      = ( src.schedule() | recover ).connect( wa_recv{ &log } );
+        op.start();
+
+        SUBCASE( "a value" )
+        {
+                src.query_next()->set_value( 1 );
+                CHECK( log.value == 1 );
+        }
+        SUBCASE( "an error" )
+        {
+                src.query_next()->set_error( 3 );
+                CHECK( log.value == 103 );
+        }
+        SUBCASE( "a stop" )
+        {
+                src.query_next()->set_stopped();
+                CHECK( log.value == 200 );
+        }
+        CHECK( log.values == 1 );
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "sender_adaptor_closure - a combined adaptor applies its parts from left to right" )
+{
+        wa_source_t src;
+        wa_log      log;
+        auto const  c  = ecor::then( ac_add{ 1 } ) | ac_twice{} | ecor::then( ac_add{ 3 } );
+        auto        op = ( src.schedule() | c ).connect( wa_recv{ &log } );
+        op.start();
+
+        SUBCASE( "a value" )
+        {
+                src.query_next()->set_value( 10 );
+                CHECK( log.values == 1 );
+                CHECK( log.value == 25 );
+        }
+        SUBCASE( "an error" )
+        {
+                src.query_next()->set_error( 3 );
+                CHECK( log.errors == 1 );
+                CHECK( log.error == 3 );
+        }
+        SUBCASE( "a stop" )
+        {
+                src.query_next()->set_stopped();
+                CHECK( log.stops == 1 );
+        }
+        CHECK( log.calls() == 1 );
+}
+
+/// Adds `by.front()`. A moved-from one has an empty `by`, and gives -1.
+struct ac_add_vec
+{
+        std::vector< int > by;
+
+        int operator()( int v ) const
+        {
+                return by.empty() ? -1 : v + by.front();
+        }
+};
+
+struct ac_just_add_vec
+{
+        ac_add_vec add;
+
+        auto operator()( int& v ) const
+        {
+                return ecor::just( add( v ) );
+        }
+};
+
+/// The value `s` completes with, -100 when it completes otherwise.
+static int ac_run( auto s )
+{
+        wa_log log;
+        auto   op = std::move( s ).connect( wa_recv{ &log } );
+        op.start();
+        return log.values == 1 && log.calls() == 1 ? log.value : -100;
+}
+
+TEST_CASE( "sender_adaptor_closure - an lvalue adaptor or sender is copied, not moved from" )
+{
+        auto a = ecor::then( ac_add_vec{ { 1 } } );
+        auto l = ecor::let_value( ac_just_add_vec{ { { 5 } } } );
+        auto c = a | l;
+        static_assert(
+            std::same_as< decltype( a | l ), decltype( std::move( a ) | std::move( l ) ) > );
+
+        auto s    = ecor::just( std::vector< int >{ 7, 8 } );
+        auto size = ecor::then( []( std::vector< int > v ) {
+                return static_cast< int >( v.size() );
+        } );
+
+        for ( int i = 0; i < 2; ++i ) {
+                CHECK( ac_run( ecor::just( 10 ) | a ) == 11 );
+                CHECK( ac_run( a( ecor::just( 10 ) ) ) == 11 );
+                CHECK( ac_run( ecor::just( 10 ) | l ) == 15 );
+                CHECK( ac_run( l( ecor::just( 10 ) ) ) == 15 );
+                CHECK( ac_run( ecor::just( 10 ) | c ) == 16 );
+                CHECK( ac_run( c( ecor::just( 10 ) ) ) == 16 );
+                CHECK( ac_run( s | size ) == 2 );
+                CHECK( ac_run( size( s ) ) == 2 );
+                CHECK( ac_run( s | ( size | a ) ) == 3 );
+        }
+}
+
+/// A sender that also derives from the base class of adaptors.
+struct ac_both : sender_adaptor_closure< ac_both >
+{
+        using sender_concept        = sender_t;
+        using completion_signatures = ecor::completion_signatures< set_value_t( int ) >;
+
+        template < sender S >
+        auto operator()( S s ) const
+        {
+                return s;
+        }
+};
+
+TEST_CASE( "sender_adaptor_closure - a type that is also a sender is no adaptor" )
+{
+        using then_t = decltype( ecor::then( ac_add{} ) );
+        static_assert( sender< ac_both > );
+        static_assert( !ac_pipeable< decltype( ecor::just( 1 ) ), ac_both > );
+        static_assert( !ac_pipeable< then_t, ac_both > );
+        static_assert( std::same_as<
+                       decltype( std::declval< ac_both >() | std::declval< then_t >() ),
+                       decltype( ecor::then( ac_both{}, ac_add{} ) ) > );
+}
+
+/// Takes a sender of an `int` only.
+struct ac_int_only : sender_adaptor_closure< ac_int_only >
+{
+        template < sender S >
+                requires std::same_as< S, decltype( ecor::just( 1 ) ) >
+        auto operator()( S s ) const
+        {
+                return s;
+        }
+};
+
+TEST_CASE( "sender_adaptor_closure - a sender that an adaptor rejects fails a constraint" )
+{
+        using int_t    = decltype( ecor::just( 1 ) );
+        using long_t   = decltype( ecor::just( 1L ) );
+        using before_t = decltype( ac_int_only{} | ecor::unstoppable );
+        using after_t  = decltype( ecor::unstoppable | ac_int_only{} );
+
+        static_assert( ac_pipeable< int_t, ac_int_only > );
+        static_assert( !ac_pipeable< long_t, ac_int_only > );
+        static_assert( ac_pipeable< int_t, before_t > );
+        static_assert( !ac_pipeable< long_t, before_t > );
+        static_assert( !ac_pipeable< int_t, after_t > );
+        static_assert( !std::invocable< before_t&, long_t > );
+}
+
+inline constexpr auto ac_recover = ecor::then( ac_add{ 1 } ) | ecor::let_error( []( int& e ) {
+                                           return ecor::just( -e );
+                                   } ) |
+                                   ecor::unstoppable;
+
+TEST_CASE( "sender_adaptor_closure - a combined adaptor can be a constant" )
+{
+        CHECK( ac_run( ecor::just( 10 ) | ac_recover ) == 11 );
+        CHECK( ac_run( ecor::just_error( 3 ) | ac_recover ) == -3 );
+}
+
+TEST_CASE( "sender_adaptor_closure - a move-only function moves through" )
+{
+        wa_log log;
+        auto   c = ecor::then( [p = std::make_unique< int >( 5 )]( int v ) {
+                         return v + *p;
+                   } ) |
+                   ac_twice{};
+        static_assert( !std::copy_constructible< decltype( c ) > );
+
+        auto op = ( ecor::just( 1 ) | std::move( c ) ).connect( wa_recv{ &log } );
+        op.start();
+        CHECK( log.value == 12 );
+        CHECK( log.calls() == 1 );
+}
+
 TEST_CASE( "then - basic operations" )
 {
         nd_mem   mem;

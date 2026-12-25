@@ -1,4 +1,4 @@
-"""What P2300's sender algorithms cost when a task awaits them: `when_all`, the three `let`
+"""What P2300's sender algorithms cost when a task awaits them: `then`, `when_all`, the three `let`
 adaptors, `stopped_as_optional` and `just_stopped`.
 
 A probe is one `task< void >` coroutine that awaits the algorithm `uses` times, every operand
@@ -7,6 +7,7 @@ the glue are compiled. `bare` awaits the plain operand instead and is the refere
 
 Algorithms:
   bare                 `co_await src.schedule()`
+  then                 a void source piped through `operands` `then`s
   when_all             `co_await when_all( a.schedule(), ... )` over `operands` void sources
   let_value            a void source, continued with another void source
   let_error            a source with `set_error_t( task_error )`, recovered with `just()`
@@ -14,16 +15,18 @@ Algorithms:
   stopped_as_optional  a stoppable `uint32_t` source, its value or stop as an optional
   just_stopped         a void source, then `co_await just_stopped()` on a run-time condition
 
-Dimensions: algo as above; operands 2 | 4 | 8 for when_all, 1 otherwise; uses 1 | 4; cfg owning
-for tasks with `promise_owns_operations`, absent for the default task configuration.
+Dimensions: algo as above; operands 2 | 4 | 8 for when_all, 1 | 3 for then, 1 otherwise;
+uses 1 | 4; cfg owning for tasks with `promise_owns_operations`, absent for the default task
+configuration.
 """
 from .common import CFGS, TASK_RECV, Probe, cell, cfg_dims, flash_of, key_of, ptask_alias
 
 NAME = 'algo'
 
-ALGOS = ('bare', 'when_all', 'let_value', 'let_error', 'let_stopped', 'stopped_as_optional',
+ALGOS = ('bare', 'then', 'when_all', 'let_value', 'let_error', 'let_stopped', 'stopped_as_optional',
          'just_stopped')
 WHEN_ALL_OPERANDS = (2, 4, 8)
+THENS = (1, 3)
 USES = (1, 4)
 
 DECLS = '''using void_src_t = ll_source< unit, set_value_t() >;
@@ -38,7 +41,7 @@ val_src_t&  the_val( int );
 
 
 def operand_counts(algo):
-    return WHEN_ALL_OPERANDS if algo == 'when_all' else (1,)
+    return {'when_all': WHEN_ALL_OPERANDS, 'then': THENS}.get(algo, (1,))
 
 
 def dims(algo, operands, uses, cfg):
@@ -49,6 +52,10 @@ def awaits(algo, operands, u):
     """The statements of one use, number `u`, of `algo`."""
     if algo == 'bare':
         return [f'co_await the_void( {u} ).schedule();']
+    if algo == 'then':
+        thens = ''.join(f' | ecor::then( [] {{ sink( (void*) {operands * u + i + 1} ); }} )'
+                        for i in range(operands))
+        return [f'co_await ( the_void( {u} ).schedule(){thens} );']
     if algo == 'when_all':
         ops = ', '.join(f'the_void( {u * operands + i} ).schedule()' for i in range(operands))
         return [f'co_await ecor::when_all( {ops} );']
@@ -130,7 +137,8 @@ def source(algo, operands, uses, cfg):
 def report(results, headers, w):
     w('### P2300 sender algorithms awaited in a task')
     w('')
-    w('A row is an algorithm, and for `when_all` its operand count; `bare` awaits the plain'
+    w('A row is an algorithm, for `when_all` with its operand count and for `then` with the number'
+      ' in the pipe; `bare` awaits the plain'
       ' operand. A parenthesis is the delta against `bare` with the same uses and configuration;'
       ' a bracket is the delta of `cur` against another header variant.')
     w('')
@@ -141,7 +149,8 @@ def report(results, headers, w):
     w('|---|' + '---:|' * len(cols))
     for algo in ALGOS:
         for n in operand_counts(algo):
-            label = algo if algo != 'when_all' else f'when_all, {n} operands'
+            label = {'when_all': f'when_all, {n} operands',
+                     'then': f'then, {n} in a row'}.get(algo, algo)
             cells = []
             for u, cfg in cols:
                 k = key_of(**dims(algo, n, u, cfg))
