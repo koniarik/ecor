@@ -240,7 +240,52 @@ struct _all_distinct< T, Ts... >
 template < typename... Ts >
 struct _type_list
 {
+        static constexpr std::size_t size = sizeof...( Ts );
 };
+
+template < std::size_t I, typename List >
+struct _type_at;
+
+template < typename T, typename... Ts >
+struct _type_at< 0, _type_list< T, Ts... > >
+{
+        using type = T;
+};
+
+template < std::size_t I, typename T, typename... Ts >
+        requires( I != 0 )
+struct _type_at< I, _type_list< T, Ts... > > : _type_at< I - 1, _type_list< Ts... > >
+{
+};
+
+/// The type at position `I` of a `_type_list`.
+template < std::size_t I, typename List >
+using _type_at_t = typename _type_at< I, List >::type;
+
+template < typename... Lists >
+struct _type_list_cat;
+
+template <>
+struct _type_list_cat<>
+{
+        using type = _type_list<>;
+};
+
+template < typename... Ts >
+struct _type_list_cat< _type_list< Ts... > >
+{
+        using type = _type_list< Ts... >;
+};
+
+template < typename... Ts, typename... Us, typename... Lists >
+struct _type_list_cat< _type_list< Ts... >, _type_list< Us... >, Lists... >
+  : _type_list_cat< _type_list< Ts..., Us... >, Lists... >
+{
+};
+
+/// One `_type_list` with the types of every list in `Lists`, in order.
+template < typename... Lists >
+using _type_list_cat_t = typename _type_list_cat< Lists... >::type;
 
 template < template < class... > class L, typename Done, typename... Ts >
 struct _unique_into_impl;
@@ -268,10 +313,6 @@ struct _unique_into_impl< L, _type_list< Done... >, T, Ts... >
 /// `L< Ts... >` with every type after its first occurrence left out.
 template < template < class... > class L, typename... Ts >
 using _unique_into_t = typename _unique_into_impl< L, _type_list<>, Ts... >::type;
-
-/// The tuple `std::tuple_cat` makes of tuples of the types `Tuples`.
-template < typename... Tuples >
-using _tuple_cat_t = decltype( std::tuple_cat( std::declval< Tuples >()... ) );
 
 template < typename F, typename Tuple, typename Is >
 struct _apply_result;
@@ -486,18 +527,18 @@ inline constexpr bool _is_sig_of = false;
 template < typename Tag, typename... A >
 inline constexpr bool _is_sig_of< Tag, Tag( A... ) > = true;
 
-/// `completion_signatures< set_value_t( A... ) >` for `std::tuple< A... >`.
-template < typename Tuple >
-struct _set_value_of_tuple;
+/// `completion_signatures< set_value_t( A... ) >` for `_type_list< A... >`.
+template < typename List >
+struct _set_value_of;
 
 template < typename... A >
-struct _set_value_of_tuple< std::tuple< A... > >
+struct _set_value_of< _type_list< A... > >
 {
         using type = completion_signatures< set_value_t( A... ) >;
 };
 
-template < typename Tuple >
-using _set_value_of_tuple_t = typename _set_value_of_tuple< Tuple >::type;
+template < typename List >
+using _set_value_of_t = typename _set_value_of< List >::type;
 
 // XXX: figure out a better name for this concept
 template < typename T >
@@ -1810,17 +1851,17 @@ template < typename... Sigs >
 struct _value_completion_impl< completion_signatures< Sigs... > >
 {
         static constexpr std::size_t count = sizeof...( Sigs );
-        using values_tuple                 = std::tuple<>;
+        using args                         = _type_list<>;
 };
 
 template < typename... Args >
 struct _value_completion_impl< completion_signatures< set_value_t( Args... ) > >
 {
         static constexpr std::size_t count = 1;
-        using values_tuple                 = std::tuple< Args... >;
+        using args                         = _type_list< Args... >;
 };
 
-/// The value completions in `Sigs`: `count` says how many there are, `values_tuple` is a tuple of
+/// The value completions in `Sigs`: `count` says how many there are, `args` is a `_type_list` of
 /// the only one's arguments. It is empty unless `count` is 1.
 template < typename Sigs >
 using _value_completion = _value_completion_impl< _filter_values_of_t< Sigs > >;
@@ -4179,22 +4220,25 @@ struct _awaitable_expected< void >
         }
 };
 
-/// The type `co_await` returns for a sender that completes with the values in `Tuple`: `void` for
-/// none, the type of a single one, and the tuple itself for more.
-template < typename Tuple >
-struct _awaitable_extract_type
+/// The type `co_await` returns for a sender that completes with values of the types in `Args`:
+/// `void` for none, the type of a single one, and a `std::tuple` of them for more.
+template < typename Args >
+struct _awaitable_extract_type;
+
+template < typename... Ts >
+struct _awaitable_extract_type< _type_list< Ts... > >
 {
-        using type = Tuple;
+        using type = std::tuple< Ts... >;
 };
 
 template < typename U >
-struct _awaitable_extract_type< std::tuple< U > >
+struct _awaitable_extract_type< _type_list< U > >
 {
         using type = U;
 };
 
 template <>
-struct _awaitable_extract_type< std::tuple<> >
+struct _awaitable_extract_type< _type_list<> >
 {
         using type = void;
 };
@@ -4628,7 +4672,7 @@ struct _promise_type
                             vals::count <= 1,
                             "Sender used in co_await must only complete with a single set_value signature" );
                         using value_type =
-                            typename _awaitable_extract_type< typename vals::values_tuple >::type;
+                            typename _awaitable_extract_type< typename vals::args >::type;
                         using recv_t =
                             typename _task_awaitable_base< _base, value_type >::_receiver;
                         using op_t = connect_type< T, recv_t >;
@@ -5313,11 +5357,15 @@ _when_any_sender< Ss..., S > operator||( _when_any_sender< Ss... > o, S s )
 
 /// -------------------------------------------------------------------------------
 
-/// Where `when_all` keeps one operand's values until every operand has completed.
-template < typename Tuple >
-struct _when_all_slot
+/// Where `when_all` keeps one operand's values, of the types in `Args`, until every operand has
+/// completed.
+template < typename Args >
+struct _when_all_slot;
+
+template < typename... Ts >
+struct _when_all_slot< _type_list< Ts... > >
 {
-        _manual_slot< Tuple > _v;
+        _manual_slot< std::tuple< Ts... > > _v;
 
         template < typename... Args >
         void store( Args&&... args )
@@ -5336,7 +5384,7 @@ struct _when_all_slot
 };
 
 template <>
-struct _when_all_slot< std::tuple<> >
+struct _when_all_slot< _type_list<> >
 {
         void store() noexcept
         {
@@ -5602,16 +5650,16 @@ struct _when_all_traits
 
         static constexpr bool _all_have_value = ( ( _value< Ss >::count == 1 ) && ... );
 
-        using _all_values = _tuple_cat_t< typename _value< Ss >::values_tuple... >;
+        using _all_values = _type_list_cat_t< typename _value< Ss >::args... >;
         using _value_sigs = std::conditional_t<
             _all_have_value,
-            _set_value_of_tuple_t< _all_values >,
+            _set_value_of_t< _all_values >,
             completion_signatures<> >;
 
         using completions =
             _sigs_merge_t< _value_sigs, _filter_out_t< set_value_t, _sigs< Ss > >... >;
 
-        using slots = std::tuple< _when_all_slot< typename _value< Ss >::values_tuple >... >;
+        using slots = std::tuple< _when_all_slot< typename _value< Ss >::args >... >;
 };
 
 template < typename... Ss >
@@ -5903,7 +5951,9 @@ struct _sink_err
         {
                 using _env = env_type< R >;
                 static_assert(
-                    std::variant_size_v< _s_errors< _env > > > 0,
+                    !std::same_as<
+                        _filter_errors_of_t< _s_completions< _env > >,
+                        completion_signatures<> >,
                     "Sender used with sink_err must have at least one error type" );
                 static_assert(
                     std::same_as< _s_values< _env >, completion_signatures<> > ||
@@ -6546,16 +6596,16 @@ struct _stopped_as_optional
         using _sigs_t = _sender_completions_t< S, std::remove_cvref_t< Env > >;
 
         template < typename Env >
-        using _values_t = typename _value_completion< _sigs_t< Env > >::values_tuple;
+        using _args_t = typename _value_completion< _sigs_t< Env > >::args;
 
         template < typename Env >
-        using _value_t = std::decay_t< std::tuple_element_t< 0, _values_t< Env > > >;
+        using _value_t = std::decay_t< _type_at_t< 0, _args_t< Env > > >;
 
         template < typename Env >
         auto get_completion_signatures( Env&& /*env*/ ) noexcept
         {
                 static_assert(
-                    std::tuple_size_v< _values_t< Env > > == 1,
+                    _args_t< Env >::size == 1,
                     "stopped_as_optional takes a sender with exactly one value completion of exactly "
                     "one argument; adapt it with then or as_variant first" );
                 return _sigs_merge_t<
@@ -7772,10 +7822,10 @@ struct _queue_call_sigs< completion_signatures< S... > >
 {
         using _sigs = completion_signatures< S... >;
 
-        static constexpr bool        basic   = ( signature< S > && ... && true );
-        static constexpr std::size_t values  = _value_completion< _sigs >::count;
-        static constexpr std::size_t stopped = std::variant_size_v<
-            typename _filter_map_tag< std::variant<>, set_stopped_t, _sigs, std::tuple >::type >;
+        static constexpr bool        basic  = ( signature< S > && ... && true );
+        static constexpr std::size_t values = _value_completion< _sigs >::count;
+        static constexpr std::size_t stopped =
+            ( std::size_t{ _is_sig_of< set_stopped_t, S > } + ... + 0 );
         static constexpr bool at_most_one_argument =
             !( _multivalue_value_signature< S >::value || ... || false );
         /// True when the value row takes no argument.
@@ -9026,7 +9076,7 @@ struct _queue_traits
         static constexpr std::size_t slot_index = _match_index< derived, U, Ts... >;
 
         template < typename U >
-        using slot_t = std::tuple_element_t< slot_index< U >, std::tuple< Ts..., void > >;
+        using slot_t = _type_at_t< slot_index< U >, _type_list< Ts..., void > >;
 
         /// Descriptor of the node that carries a `T`.
         template < typename T >

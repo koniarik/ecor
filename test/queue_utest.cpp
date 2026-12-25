@@ -2679,6 +2679,12 @@ TEST_CASE( "push_and_wait - exists exactly when the signature set is not empty" 
                        completion_signatures< set_value_t( int, int ) > >::at_most_one_argument );
         static_assert(
             _queue_call_sigs<
+                completion_signatures< set_value_t(), set_error_t( int ) > >::stopped == 0 );
+        static_assert(
+            _queue_call_sigs< completion_signatures< set_value_t(), set_stopped_t() > >::stopped ==
+            1 );
+        static_assert(
+            _queue_call_sigs<
                 completion_signatures< set_stopped_t(), set_stopped_t() > >::stopped == 2 );
         static_assert( !_queue_call_sigs< completion_signatures< get_stopped_t() > >::basic );
 }

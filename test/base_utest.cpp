@@ -943,13 +943,22 @@ TEST_CASE( "_unique_into_t - drops every type after its first occurrence" )
                        std::tuple< int const, int > > );
 }
 
-TEST_CASE( "_tuple_cat_t - the tuple of every element in order" )
+TEST_CASE( "_type_list - size, _type_at_t and _type_list_cat_t" )
 {
-        static_assert( std::same_as< _tuple_cat_t<>, std::tuple<> > );
-        static_assert( std::same_as< _tuple_cat_t< std::tuple< int > >, std::tuple< int > > );
-        static_assert( std::same_as<
-                       _tuple_cat_t< std::tuple< int, char >, std::tuple<>, std::tuple< int& > >,
-                       std::tuple< int, char, int& > > );
+        static_assert( _type_list<>::size == 0 );
+        static_assert( _type_list< int, int, void >::size == 3 );
+
+        using list_t = _type_list< int, char&, void >;
+        static_assert( std::same_as< _type_at_t< 0, list_t >, int > );
+        static_assert( std::same_as< _type_at_t< 1, list_t >, char& > );
+        static_assert( std::same_as< _type_at_t< 2, list_t >, void > );
+
+        static_assert( std::same_as< _type_list_cat_t<>, _type_list<> > );
+        static_assert( std::same_as< _type_list_cat_t< _type_list< int > >, _type_list< int > > );
+        static_assert(
+            std::same_as<
+                _type_list_cat_t< _type_list< int, char >, _type_list<>, _type_list< int& > >,
+                _type_list< int, char, int& > > );
 }
 
 struct ut_category
@@ -969,7 +978,7 @@ TEST_CASE( "_apply_result_t - the elements have the value category of the tuple"
         static_assert( std::same_as< _apply_result_t< ut_category, std::tuple<> >, void > );
 }
 
-TEST_CASE( "_is_sig_of and _set_value_of_tuple_t" )
+TEST_CASE( "_is_sig_of and _set_value_of_t" )
 {
         static_assert( _is_sig_of< set_value_t, set_value_t() > );
         static_assert( _is_sig_of< set_value_t, set_value_t( int, char ) > );
@@ -978,10 +987,10 @@ TEST_CASE( "_is_sig_of and _set_value_of_tuple_t" )
         static_assert( _is_sig_of< set_error_t, set_error_t( int& ) > );
         static_assert( _is_sig_of< set_stopped_t, set_stopped_t() > );
         static_assert( std::same_as<
-                       _set_value_of_tuple_t< std::tuple<> >,
+                       _set_value_of_t< _type_list<> >,
                        completion_signatures< set_value_t() > > );
         static_assert( std::same_as<
-                       _set_value_of_tuple_t< std::tuple< int, char& > >,
+                       _set_value_of_t< _type_list< int, char& > >,
                        completion_signatures< set_value_t( int, char& ) > > );
 }
 
@@ -12987,10 +12996,10 @@ TEST_CASE( "_value_completion - how many value completions there are, and the on
         CHECK( empty::count == 1 );
         CHECK( single::count == 1 );
         CHECK( several::count == 2 );
-        CHECK( std::same_as< none::values_tuple, std::tuple<> > );
-        CHECK( std::same_as< empty::values_tuple, std::tuple<> > );
-        CHECK( std::same_as< single::values_tuple, std::tuple< int, std::string& > > );
-        CHECK( std::same_as< several::values_tuple, std::tuple<> > );
+        CHECK( std::same_as< none::args, _type_list<> > );
+        CHECK( std::same_as< empty::args, _type_list<> > );
+        CHECK( std::same_as< single::args, _type_list< int, std::string& > > );
+        CHECK( std::same_as< several::args, _type_list<> > );
 }
 
 /// Its constructor accepts anything, but compiles only for an `int`.
