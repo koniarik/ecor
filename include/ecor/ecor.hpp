@@ -696,6 +696,11 @@ constexpr T _align_idx( uint8_t const* buff, T idx, std::size_t align ) noexcept
         return (T) ( p - buff );
 }
 
+constexpr std::size_t _round_up( std::size_t v, std::size_t to ) noexcept
+{
+        return ( v + to - 1 ) / to * to;
+}
+
 /// Whether `bytes` from offset `at` end at or before `end`, for any `at` and `bytes`.
 constexpr bool _fits_in( std::size_t at, std::size_t bytes, std::size_t end ) noexcept
 {
@@ -995,6 +1000,9 @@ struct circular_buffer_memory : Base
                 index_type prev_idx = npos;
         };
 
+        /// Bytes in front of each block, the padding for its alignment not included.
+        static constexpr std::size_t block_overhead = sizeof( _node );
+
 private:
         /// XXX: verify that test case scenarion in which we use this as a "stack" exists, it is
         /// expected to behave well in that case
@@ -1253,6 +1261,9 @@ struct fifo_buffer_memory : Base
             "IndexType must be an unsigned integer type" );
 
         using index_type = IndexType;
+
+        /// Bytes in front of each block, the padding for its alignment not included.
+        static constexpr std::size_t block_overhead = 0;
 
         template < std::size_t N >
                 requires( std::numeric_limits< IndexType >::max() >= N )
@@ -3721,6 +3732,12 @@ struct task_core
                 for ( std::size_t i = 0; i < n; ++i )
                         if ( !run_once() )
                                 break;
+        }
+
+        /// True when no task is ready to run.
+        [[nodiscard]] bool idle() const noexcept
+        {
+                return _ready_tasks.empty();
         }
 
         /// Reschedule a task by adding it's promise to the list of ready tasks. The task will be
@@ -9482,6 +9499,23 @@ struct async_queue
           : _core( mem )
         {
         }
+
+        /// Bytes that one `T` takes in a ring. The end of a ring stays unused when an element does
+        /// not fit there, so a buffer needs the sum over its elements plus `max_node_size`.
+        template < typename T >
+                requires( _queue_pushable< async_queue, T > )
+        static constexpr std::size_t node_size =
+            // Every node ends at a multiple of `alignof( _queue_node )`, where the next may start.
+            _round_up( mem_type::block_overhead, alignof( _queue_node ) ) +
+            sizeof( _queue_node_of< T > ) + alignof( _queue_node_of< T > ) - alignof( _queue_node );
+
+        /// The largest `node_size` of the element types.
+        static constexpr std::size_t max_node_size = [] {
+                static_assert(
+                    !_traits::derived,
+                    "with derived_elements, take the largest node_size of the types you push" );
+                return std::max( { node_size< Ts >... } );
+        }();
 
         async_queue( async_queue const& )            = delete;
         async_queue& operator=( async_queue const& ) = delete;

@@ -62,6 +62,30 @@ struct err
 {
 };
 
+static task< void > idle_waiting_task( task_ctx&, ll_source< unit, set_value_t() >& src )
+{
+        co_await src.schedule();
+}
+
+TEST_CASE( "task_core - idle() is false while a task is ready to run" )
+{
+        nd_mem                           mem;
+        task_ctx                         ctx{ mem };
+        ll_source< unit, set_value_t() > src;
+        CHECK( ctx.core.idle() );
+
+        auto op = idle_waiting_task( ctx, src ).connect( _dummy_receiver{} );
+        op.start();
+        CHECK( !ctx.core.idle() );
+        ctx.core.run_n( 1 );  // waits for the source
+        CHECK( ctx.core.idle() );
+
+        src.query_next()->set_value();
+        CHECK( !ctx.core.idle() );
+        ctx.core.run_n( 1 );  // ends
+        CHECK( ctx.core.idle() );
+}
+
 TEST_CASE( "unique_span - basic operations" )
 {
         int deleted_count = 0;

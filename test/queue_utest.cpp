@@ -24,11 +24,16 @@
 #include "doctest.h"
 #include "ecor/ecor.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <memory>
 #include <optional>
+#include <set>
+#include <span>
 #include <string>
 #include <utility>
 #include <variant>
@@ -5830,6 +5835,246 @@ TEST_CASE( "event_pump - taking the last queued item completes a pending close()
         CHECK( log.back() == "done:2" );
         CHECK( mem.live == 0 );
         CHECK( !ctx.core.run_once() );
+}
+
+namespace
+{
+        /// `Mem` that records the address of each live block, oldest first.
+        template < typename Mem >
+        struct spied_ring : Mem
+        {
+                using Mem::Mem;
+
+                std::vector< std::size_t > live;
+
+                void* allocate( std::size_t bytes, std::size_t align )
+                {
+                        void* p = Mem::allocate( bytes, align );
+                        if ( p )
+                                live.push_back( reinterpret_cast< std::uintptr_t >( p ) );
+                        return p;
+                }
+
+                void deallocate( void* p, std::size_t bytes, std::size_t align )
+                {
+                        live.erase( live.begin() );
+                        Mem::deallocate( p, bytes, align );
+                }
+        };
+
+        using spied_fifo = spied_ring< fifo_buffer_memory< uint16_t > >;
+        using spied_circ = spied_ring< circular_buffer_memory< uint16_t > >;
+
+        struct words
+        {
+                uint32_t w[5] = {};
+        };
+        struct pair_of_words
+        {
+                uint64_t w[2] = {};
+        };
+        struct alignas( 32 ) wide
+        {
+                uint8_t b[40] = {};
+        };
+
+        template < typename Mem, typename... Ts >
+        using sized_q = async_queue< queue_default_cfg< Mem >, Ts... >;
+
+        /// Pushes a value of the element type at index `i`.
+        template < typename CFG, typename... Ts >
+        bool push_at( async_queue< CFG, Ts... >& q, std::size_t i )
+        {
+                bool        ok = false;
+                std::size_t at = 0;
+                ( ( at++ == i ? void( ok = q.try_push( Ts{} ) ) : void() ), ... );
+                return ok;
+        }
+
+        /// Bytes for `Ns` elements of each type of the queue.
+        template < std::size_t... Ns, typename CFG, typename... Ts >
+        constexpr std::size_t sum_of( async_queue< CFG, Ts... > const* )
+        {
+                return ( (Ns * async_queue< CFG, Ts... >::template node_size< Ts >) +... );
+        }
+
+        /// Reaches every state that pushes and pops lead to while at most `Ns` elements of each
+        /// type are queued, in a buffer of `Size` bytes that starts `skew` bytes behind an aligned
+        /// address. True when no push failed.
+        template < typename Q, std::size_t Size, std::size_t... Ns >
+        bool always_fits( std::size_t skew )
+        {
+                static constexpr std::size_t types       = sizeof...( Ns );
+                static constexpr std::size_t pop         = types;
+                static constexpr std::size_t room[types] = { Ns... };
+
+                alignas( 64 ) uint8_t raw[Size + 64];
+
+                std::set< std::vector< std::size_t > >   seen;
+                std::deque< std::vector< std::size_t > > todo{ {} };
+                while ( !todo.empty() ) {
+                        auto const path = std::move( todo.front() );
+                        todo.pop_front();
+                        for ( std::size_t op = 0; op <= types; ++op ) {
+                                typename Q::mem_type mem{
+                                    std::span< uint8_t, Size >{ raw + skew, Size } };
+                                Q                         q{ mem };
+                                std::deque< std::size_t > queued;
+                                auto const                run = [&]( std::size_t o ) {
+                                        if ( o == pop ) {
+                                                queued.pop_front();
+                                                return bool( q.try_pop() );
+                                        }
+                                        queued.push_back( o );
+                                        return push_at( q, o );
+                                };
+                                for ( std::size_t o : path )
+                                        std::ignore = run( o );
+                                if ( op == pop ? queued.empty() :
+                                                 std::ranges::count( queued, op ) ==
+                                                     std::ptrdiff_t( room[op] ) )
+                                        continue;
+                                if ( !run( op ) )
+                                        return false;
+                                // Together with the live blocks, the free bytes decide where the
+                                // next one goes.
+                                auto state = mem.live;
+                                state.push_back( mem.used_bytes() );
+                                state.insert( state.end(), queued.begin(), queued.end() );
+                                if ( !seen.insert( state ).second )
+                                        continue;
+                                auto next = path;
+                                next.push_back( op );
+                                todo.push_back( std::move( next ) );
+                        }
+                }
+                return true;
+        }
+
+        /// `always_fits` in a buffer as `node_size` asks for: the sum and `max_node_size`.
+        template < typename Q, std::size_t... Ns >
+        bool fits_by_rule( std::size_t skew )
+        {
+                constexpr std::size_t sum = sum_of< Ns... >( static_cast< Q* >( nullptr ) );
+                return always_fits< Q, sum + Q::max_node_size, Ns... >( skew );
+        }
+
+        /// Ring that puts 10 bytes in front of each block.
+        struct own_ring_mem : nd_mem
+        {
+                static constexpr std::size_t block_overhead = 10;
+        };
+
+        template < typename Q, typename T >
+        concept has_node_size = requires { Q::template node_size< T >; };
+
+        template < typename Mem >
+        struct sized_derived_cfg : queue_default_cfg< Mem >
+        {
+                static constexpr bool trivially_copyable_only = false;
+                static constexpr bool derived_elements        = true;
+        };
+
+        struct shape_base
+        {
+        };
+        struct small_shape : shape_base
+        {
+                uint8_t v = 0;
+        };
+        struct large_shape : shape_base
+        {
+                uint32_t v[7] = {};
+        };
+        using shape_q =
+            async_queue< sized_derived_cfg< fifo_buffer_memory< uint16_t > >, shape_base >;
+}  // namespace
+
+TEST_CASE_TEMPLATE(
+    "async_queue - the sum of node_size and max_node_size always fit",
+    Mem,
+    spied_fifo,
+    spied_circ )
+{
+        for ( std::size_t skew : { 0, 1, 7, 8, 31 } ) {
+                CAPTURE( skew );
+                CHECK( fits_by_rule< sized_q< Mem, uint8_t >, 1 >( skew ) );
+                CHECK( fits_by_rule< sized_q< Mem, uint8_t >, 3 >( skew ) );
+                CHECK( fits_by_rule< sized_q< Mem, wide >, 3 >( skew ) );
+                CHECK( fits_by_rule< sized_q< Mem, uint8_t, words >, 1, 1 >( skew ) );
+                CHECK( fits_by_rule< sized_q< Mem, uint8_t, words >, 3, 1 >( skew ) );
+                CHECK( fits_by_rule< sized_q< Mem, uint8_t, words >, 1, 3 >( skew ) );
+                CHECK( fits_by_rule< sized_q< Mem, uint8_t, pair_of_words >, 4, 2 >( skew ) );
+                CHECK( fits_by_rule< sized_q< Mem, uint8_t, wide >, 2, 2 >( skew ) );
+                CHECK( fits_by_rule< sized_q< Mem, uint8_t, words, wide >, 1, 2, 1 >( skew ) );
+        }
+}
+
+TEST_CASE_TEMPLATE( "async_queue - node_size is no more than needed", Mem, spied_fifo, spied_circ )
+{
+        // One type in an aligned buffer leaves no end unused.
+        using one = sized_q< Mem, uint8_t >;
+        CHECK( always_fits< one, 3 * one::template node_size< uint8_t >, 3 >( 0 ) );
+        CHECK( !always_fits< one, 3 * one::template node_size< uint8_t > - 1, 3 >( 0 ) );
+
+        // Two types need more than the sum.
+        using two                 = sized_q< Mem, uint8_t, words >;
+        constexpr std::size_t sum = sum_of< 1, 3 >( static_cast< two* >( nullptr ) );
+        CHECK( !always_fits< two, sum, 1, 3 >( 0 ) );
+}
+
+TEST_CASE( "async_queue - node_size counts the overhead and the alignment" )
+{
+        constexpr std::size_t node = sizeof( _queue_node_of< uint8_t > );
+        constexpr std::size_t unit = alignof( _queue_node );
+
+        using fifo = sized_q< fifo_buffer_memory< uint16_t >, uint8_t, wide >;
+        using circ = sized_q< circular_buffer_memory< uint16_t >, uint8_t >;
+        static_assert( fifo::node_size< uint8_t > == node );
+        static_assert( fifo::node_size< wide > == sizeof( _queue_node_of< wide > ) + 32 - unit );
+        static_assert( fifo::max_node_size == fifo::node_size< wide > );
+        static_assert( circ::node_size< uint8_t > == node + _round_up( 4, unit ) );
+
+        // A memory resource of the user states its own overhead.
+        using own = sized_q< own_ring_mem, uint8_t >;
+        static_assert( own::node_size< uint8_t > == node + _round_up( 10, unit ) );
+
+        // Exists for the types that can be pushed, derived ones included.
+        static_assert(
+            shape_q::node_size< large_shape > == sizeof( _queue_node_of< large_shape > ) );
+        static_assert( has_node_size< shape_q, small_shape > );
+        static_assert( !has_node_size< shape_q, words > );
+        static_assert( !has_node_size< circ, words > );
+}
+
+TEST_CASE( "event_pump - the event being handled needs room in the buffer, too" )
+{
+        using queue = async_queue< queue_default_cfg< fifo_buffer_memory< uint16_t > >, int >;
+        using pump = event_pump< pump_default_cfg< task_ctx, task< void > >, queue, plain_handler >;
+
+        nd_mem                         tmem;
+        task_ctx                       ctx{ tmem };
+        alignas( 8 ) uint8_t           buffer[3 * queue::node_size< int >];
+        fifo_buffer_memory< uint16_t > mem{ buffer };
+        queue                          q{ mem };
+        std::vector< std::string >     log;
+        pump                           p{ ctx, q, plain_handler{ &log } };
+        p.start();
+        CHECK( ctx.core.run_once() );  // pump: parks
+
+        CHECK( q.try_push( 0 ) );
+        CHECK( q.try_push( 1 ) );
+        CHECK( q.try_push( 2 ) );
+        for ( int i = 3; i < 20; ++i ) {
+                CHECK( ctx.core.run_once() );  // pump: starts the handler, keeping the event
+                CHECK( q.size() == 2 );
+                CHECK( !q.try_push( i ) );
+                CHECK( ctx.core.run_once() );  // handler
+                CHECK( !q.try_push( i ) );
+                CHECK( ctx.core.run_once() );  // pump: releases the event, takes the next
+                CHECK( q.try_push( i ) );
+        }
+        CHECK( log.size() == 17 );
 }
 
 }  // namespace ecor

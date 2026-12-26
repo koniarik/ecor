@@ -188,6 +188,21 @@ ecor::task<void> worker_a(ecor::task_ctx& ctx)
 If a stop has already been requested at the point of suspension, the task completes with
 `set_stopped()` instead of resuming — no callbacks or extra allocations involved.
 
+### Sleeping When Idle
+
+`task_core::idle()` is true when no task is ready to run:
+
+```cpp
+void run_forever(ecor::task_ctx& ctx)
+{
+    while (true) {
+        ctx.core.run_n(16);
+        if (ctx.core.idle())
+            __WFI();
+    }
+}
+```
+
 ## Event Sources — `ll_source`
 
 `ll_source<T, S...>` is the core event source primitive in ecor. It maintains a doubly-linked
@@ -1663,6 +1678,29 @@ several pumps on the queue, a pump beside `pop()` or `try_pop()`, or a `pop()` r
 another element inside `set_value()`. Such a queue needs a `circular_buffer_memory`, where the space
 of a node freed between two held ones is reused only once every older node, or every newer one, has
 been freed.
+
+### Sizing the Buffer
+
+`node_size<T>` is the number of bytes one `T` takes in the buffer. Add up the elements that have to
+fit, and `max_node_size` on top, since an element never wraps around the end of the buffer:
+
+```cpp
+struct tick { uint32_t ms; };
+struct packet { uint8_t data[12]; };
+
+using ring = ecor::circular_buffer_memory<uint16_t>;
+using radio_queue = ecor::async_queue<ecor::queue_default_cfg<ring>, tick, packet>;
+
+// 4 ticks and 2 packets.
+uint8_t radio_buffer[4 * radio_queue::node_size<tick> + 2 * radio_queue::node_size<packet> +
+                     radio_queue::max_node_size];
+ring        radio_mem{radio_buffer};
+radio_queue radio_events{radio_mem};
+```
+
+Count an element that is still being handled, too. The sum holds when the queue has the ring to
+itself and one consumer drains it. A memory resource of your own needs a
+`static constexpr std::size_t block_overhead`, the bytes it puts in front of each block.
 
 ### Configuration
 
