@@ -7215,17 +7215,11 @@ struct _async_destroy_t
 };
 inline constexpr _async_destroy_t async_destroy{};
 
-enum class _cb_state : uint8_t
-{
-        alive,
-        queued,
-        destroying,
-};
-
 struct _async_arena_cb_base : zll::ll_base< _async_arena_cb_base >
 {
-        virtual void start_destroy()  = 0;
-        virtual void finish_cleanup() = 0;
+        virtual void start_destroy() = 0;
+        /// Destroys and frees this block when `cleaned`.
+        virtual void finish_cleanup( bool cleaned ) = 0;
 
 protected:
         ~_async_arena_cb_base() = default;
@@ -7255,12 +7249,16 @@ struct _async_arena_core_base : _reschedulable
         void _resume()
         {
                 if ( _active ) {
-                        _active->finish_cleanup();
-                        _active = nullptr;
+                        _active->finish_cleanup( _cleaned );
+                        if ( _cleaned )
+                                _active = nullptr;
                 }
 
-                if ( !_destroy_queue.empty() ) {
+                if ( !_active && !_destroy_queue.empty() )
                         _active = &_destroy_queue.take_front();
+
+                if ( _active ) {
+                        _cleaned = false;
                         _active->start_destroy();
                 } else if ( _stopped && _alive_list.empty() ) {
                         broadcast( _done_src, []( auto& e ) {
@@ -7273,7 +7271,9 @@ struct _async_arena_core_base : _reschedulable
         zll::ll_list< _async_arena_cb_base > _destroy_queue;
         _async_arena_cb_base*                _active  = nullptr;
         bool                                 _stopped = false;
-        ll_source< unit, set_value_t() >     _done_src;
+        /// Whether the cleanup of `_active` succeeded; it is started again until it does.
+        bool                             _cleaned = false;
+        ll_source< unit, set_value_t() > _done_src;
 
         struct _destroy_receiver
         {
@@ -7283,6 +7283,7 @@ struct _async_arena_core_base : _reschedulable
 
                 void set_value( auto&&... /*vals*/ ) noexcept
                 {
+                        _core->_cleaned = true;
                         _core->_on_destroy_complete();
                 }
 
@@ -7308,22 +7309,18 @@ struct _async_arena_cb_counted : _async_arena_cb_base
         void add_ref() noexcept
         {
                 ECOR_ASSERT( _refs > 0 );
-                ECOR_ASSERT( _state == _cb_state::alive );
                 ++_refs;
         }
 
         void release() noexcept
         {
                 ECOR_ASSERT( _refs > 0 );
-                if ( --_refs == 0 ) {
-                        _state = _cb_state::queued;
+                if ( --_refs == 0 )
                         _arena._enqueue_destroy( *this );
-                }
         }
 
         _async_arena_core_base& _arena;
-        uint32_t                _refs  = 1;
-        _cb_state               _state = _cb_state::alive;
+        uint32_t                _refs = 1;
 
 protected:
         ~_async_arena_cb_counted() = default;
@@ -7367,30 +7364,39 @@ struct _async_arena_control_block final : _async_arena_cb_counted
 
         void start_destroy() override
         {
-                ECOR_ASSERT( _state == _cb_state::queued );
-                _state = _cb_state::destroying;
+                ECOR_ASSERT( _refs == 0 );
 
                 auto& arena = static_cast< _async_arena_core< Ctx, Mem >& >( _arena );
+                task_memory_resource& op_mem = get_memory_resource( arena._ctx );
 
-                using op_t = _destroy_op_t;
-
-                auto  s = ecor::async_destroy( arena._ctx, _object );
-                void* p = ecor::allocate( arena._mem, sizeof( op_t ), alignof( op_t ) );
-                ECOR_ASSERT( p );
-                _destroy_op =
-                    ::new ( p ) op_t( std::move( s ).connect( _destroy_receiver{ &_arena } ) );
+                void* p =
+                    ecor::allocate( op_mem, sizeof( _destroy_op_t ), alignof( _destroy_op_t ) );
+                _destroy_op = static_cast< _destroy_op_t* >( p );
+                if ( !p ) {
+                        _arena._on_destroy_complete();
+                        return;
+                }
+                ::new ( p ) _destroy_op_t(
+                    ecor::async_destroy( arena._ctx, _object )
+                        .connect( _destroy_receiver{ &_arena } ) );
                 _destroy_op->start();
         }
 
-        void finish_cleanup() override
+        void finish_cleanup( bool cleaned ) override
         {
                 auto& arena = static_cast< _async_arena_core< Ctx, Mem >& >( _arena );
-
-                using op_t = _destroy_op_t;
-                _destroy_op->~op_t();
-                ecor::deallocate( arena._mem, _destroy_op, sizeof( op_t ), alignof( op_t ) );
-                _destroy_op = nullptr;
-                auto& mem   = arena._mem;
+                if ( _destroy_op ) {
+                        _destroy_op->~_destroy_op_t();
+                        task_memory_resource& op_mem = get_memory_resource( arena._ctx );
+                        ecor::deallocate(
+                            op_mem,
+                            _destroy_op,
+                            sizeof( _destroy_op_t ),
+                            alignof( _destroy_op_t ) );
+                }
+                if ( !cleaned )
+                        return;
+                auto& mem = arena._mem;
                 this->~_async_arena_control_block();
                 ecor::deallocate(
                     mem,
@@ -7567,16 +7573,18 @@ private:
 /// alive objects and pending destructions, and provides a sender that completes when all pending
 /// destructions have finished after shutdown is initiated.
 ///
-/// Any memory is allocated via `Mem` memory resource provided to the arena. Arena allocates newly
-/// created objects and all internal bookkeeping structures (control blocks, destroy operations)
-/// from the provided memory resource, and deallocates them when they are destroyed.
+/// `Mem` holds one block per object, with the object and its reference count. Objects are freed in
+/// the order their last `async_ptr` goes. A `fifo_buffer_memory` serves where that is the order
+/// they were made in, a `circular_buffer_memory` in any case.
 ///
-/// Objects are freed as their last `async_ptr` goes, in no particular order, so `Mem` must take
-/// blocks back in any order: a `circular_buffer_memory` serves, a `fifo_buffer_memory` does not.
+/// The operation state of the sender that `async_destroy()` returns lives in the memory resource
+/// of `Ctx`, as the frames of cleanup tasks do. One object is cleaned up at a time, so a context
+/// with a memory resource of its own needs room for the largest cleanup only.
 ///
-/// The resulting operation state from sender returned by objects `async_destroy()` is stored in
-/// memory blocked allocated from the arena's memory resource, and is properly destroyed and
-/// deallocated when the destruction completes.
+/// An object is destroyed only after its cleanup completed with `set_value()`. A cleanup that
+/// fails, is stopped or gets no memory is started again in the next scheduler round, with another
+/// call of `async_destroy()`, until it succeeds; the objects behind it wait. While tries fail at
+/// once, the arena always has work ready, so `run_once()` keeps returning true.
 ///
 /// The arena itself is not thread-safe and must be used from a single task context.
 ///

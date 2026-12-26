@@ -1543,8 +1543,8 @@ When the last `async_ptr` is dropped, the arena:
 1. Enqueues the object for destruction,
 2. Calls `ecor::async_destroy(ctx, obj)` which must return a sender,
 3. Connects and starts that sender,
-4. On the first `run_once()` tick after it completes, calls `~T()` and frees the control block
-   memory.
+4. On the first `run_once()` tick after it completes with `set_value()`, calls `~T()` and frees the
+   control block memory. After any other completion it repeats steps 2 and 3.
 
 ### The `async_destroy` CPO
 
@@ -1599,14 +1599,22 @@ ecor::task<void> shutdown(ecor::task_ctx& ctx, ecor::async_arena<ecor::task_ctx,
 - **Single-threaded, not interrupt-safe** — all pointer operations and `run_once()` must
   happen on the same thread.
 - **Single allocation per object** — control block and `T` are allocated together
-  (make_shared style).
+  (make_shared style), from the memory resource given to the arena.
+- **Cleanup uses the memory of the context** — the destroy sender's operation state and the frames
+  of a cleanup task come from the memory resource of the context given to the arena. Objects are
+  cleaned up one at a time, so that memory needs room for one cleanup.
+- **A cleanup is repeated until it succeeds** — an object is destroyed only after its destroy sender
+  completed with `set_value()`. When it completes with an error, is stopped, or gets no memory, the
+  arena calls `async_destroy()` again in the next scheduler round. `async_destroy()` must therefore
+  cope with an object that is already partly cleaned up. Until the cleanup succeeds, the objects
+  behind it wait and the arena's own `async_destroy()` does not complete. If each try fails at once,
+  `run_once()` keeps returning `true`, so a main loop that sleeps when there is no work stays awake.
 - **Two-phase cleanup** — the object is destroyed, and the destroy sender's operation state
   freed, on a separate `run_once()` tick after that sender completes. `T` may own the source
   that completes its destroy sender, as `widget` above does, so `~T()` must not run inside that
   completion.
-- **Frees in any order** — an object goes when its last pointer does, so the memory resource must
-  take blocks back in any order: a `circular_buffer_memory` serves, a `fifo_buffer_memory` does
-  not.
+- **Frees objects in the order their last pointers go** — a `fifo_buffer_memory` serves where that
+  is the order they were made in, a `circular_buffer_memory` in any case.
 
 ## Async Queue - Heterogeneous Event Queue
 

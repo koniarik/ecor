@@ -180,43 +180,43 @@
    0
   ],
   "arena/arenas=1,mems=1,objs=1": [
-   876,
+   914,
    0
   ],
   "arena/arenas=1,mems=1,objs=4": [
-   1604,
+   1680,
    0
   ],
   "arena/arenas=2,mems=1,objs=1": [
-   1238,
+   1296,
    0
   ],
   "arena/arenas=2,mems=1,objs=4": [
-   2674,
+   2802,
    0
   ],
   "arena/arenas=2,mems=n,objs=1": [
-   1524,
+   1552,
    0
   ],
   "arena/arenas=2,mems=n,objs=4": [
-   2932,
+   3040,
    0
   ],
   "arena/arenas=4,mems=1,objs=1": [
-   1854,
+   1930,
    0
   ],
   "arena/arenas=4,mems=1,objs=4": [
-   4726,
+   4914,
    0
   ],
   "arena/arenas=4,mems=n,objs=1": [
-   2502,
+   2520,
    0
   ],
   "arena/arenas=4,mems=n,objs=4": [
-   5354,
+   5502,
    0
   ],
   "awaited/kind=child,rows=full,n=1,distinct=0": [

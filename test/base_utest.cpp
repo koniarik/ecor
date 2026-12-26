@@ -15609,6 +15609,130 @@ namespace async_arena_test
                 }
         };
 
+        /// Runs tasks on the core of another context, with their frames in a memory of its own.
+        struct cleanup_ctx
+        {
+                task_core&           core;
+                task_memory_resource alloc;
+
+                task_core& query( get_task_core_t /*tag*/ ) noexcept
+                {
+                        return core;
+                }
+
+                std::reference_wrapper< task_memory_resource >
+                query( get_memory_resource_t /*tag*/ ) noexcept
+                {
+                        return alloc;
+                }
+        };
+
+        /// Object whose cleanup is a task that takes two scheduler rounds.
+        struct task_cleaned_obj
+        {
+                bool* cleaned;
+        };
+
+        static task< void > async_destroy( cleanup_ctx&, task_cleaned_obj& obj )
+        {
+                co_await suspend;
+                *obj.cleaned = true;
+        }
+
+        /// Refuses the next `fails` allocations made after `lets` others.
+        struct refusing_mem : nd_mem
+        {
+                int lets  = 0;
+                int fails = 0;
+
+                void* allocate( std::size_t bytes, std::size_t align )
+                {
+                        if ( lets > 0 )
+                                --lets;
+                        else if ( fails > 0 ) {
+                                --fails;
+                                return nullptr;
+                        }
+                        return nd_mem::allocate( bytes, align );
+                }
+        };
+
+        /// Object whose cleanup is a task that logs each try. The first `errors` tries end with an
+        /// error and the `stops` after them stopped.
+        struct logged_obj
+        {
+                std::vector< std::string >* log;
+                std::string                 name;
+                int                         errors = 0;
+                int                         stops  = 0;
+
+                logged_obj(
+                    std::vector< std::string >& log,
+                    std::string                 name,
+                    int                         errors = 0,
+                    int                         stops  = 0 )
+                  : log( &log )
+                  , name( std::move( name ) )
+                  , errors( errors )
+                  , stops( stops )
+                {
+                }
+
+                logged_obj( logged_obj const& )            = delete;
+                logged_obj& operator=( logged_obj const& ) = delete;
+
+                ~logged_obj()
+                {
+                        log->push_back( name + " destroyed" );
+                }
+        };
+
+        static task< void > async_destroy( task_ctx&, logged_obj& obj )
+        {
+                obj.log->push_back( obj.name + " cleaned" );
+                if ( obj.errors > 0 ) {
+                        --obj.errors;
+                        co_await just_error( task_error::task_unfinished );
+                }
+                if ( obj.stops > 0 ) {
+                        --obj.stops;
+                        co_await just_stopped();
+                }
+        }
+
+        /// Object whose cleanup completes as soon as it is started.
+        struct sync_cleaned_obj
+        {
+                std::vector< std::string >* log;
+
+                auto async_destroy()
+                {
+                        log->push_back( "cleaned" );
+                        return just();
+                }
+
+                ~sync_cleaned_obj()
+                {
+                        log->push_back( "destroyed" );
+                }
+        };
+
+        static task< void >
+        frees_mem( task_ctx&, std::vector< std::string >& log, refusing_mem& mem )
+        {
+                co_await suspend;
+                log.push_back( "other" );
+                mem.fails = 0;
+        }
+
+        /// Runs the arena until no cleanup of a `tracked_obj` is left.
+        static void finish_cleanups( task_ctx& ctx, ll_source< unit, set_value_t() >& destroy_src )
+        {
+                for ( int i = 0; i < 10000 && ctx.core.run_once(); ++i )
+                        if ( auto* e = destroy_src.query_next() )
+                                e->set_value();
+                REQUIRE( !ctx.core.run_once() );
+        }
 
 }  // namespace async_arena_test
 
@@ -15655,6 +15779,315 @@ TEST_CASE( "async_arena - basic lifecycle" )
 
         ctx.core.run_once();  // arena sees empty alive list, fires done
         CHECK( done );
+}
+
+TEST_CASE( "async_arena - a cleanup operation lives in the memory of the context" )
+{
+        using namespace async_arena_test;
+
+        nd_mem   ctx_mem;
+        nd_mem   obj_mem;
+        task_ctx ctx{ ctx_mem };
+
+        ll_source< unit, set_value_t() > destroy_src;
+        std::vector< int >               log;
+
+        async_arena< task_ctx, nd_mem > arena( ctx, obj_mem );
+
+        auto ptr = arena.make< tracked_obj >( 1, log, destroy_src );
+        CHECK( obj_mem.live == 1 );
+        CHECK( ctx_mem.live == 0 );
+
+        ptr.reset();
+        CHECK( ctx.core.run_once() );  // starts the cleanup
+        CHECK( obj_mem.live == 1 );
+        CHECK( ctx_mem.live == 1 );
+
+        destroy_src.query_next()->set_value();
+        CHECK( ctx.core.run_once() );  // frees the operation and the object
+        CHECK( log == std::vector< int >{ 1 } );
+        CHECK( obj_mem.live == 0 );
+        CHECK( ctx_mem.live == 0 );
+        CHECK( !ctx.core.run_once() );
+}
+
+TEST_CASE( "async_arena - a cleanup task lives in the memory of its own context" )
+{
+        using namespace async_arena_test;
+
+        nd_mem      ctx_mem;
+        nd_mem      cleanup_mem;
+        nd_mem      obj_mem;
+        task_ctx    ctx{ ctx_mem };
+        cleanup_ctx cctx{ ctx.core, cleanup_mem };
+        bool        cleaned = false;
+
+        async_arena< cleanup_ctx, nd_mem > arena( cctx, obj_mem );
+
+        arena.make< task_cleaned_obj >( &cleaned ).reset();
+        CHECK( ctx.core.run_once() );  // starts the cleanup
+        CHECK( obj_mem.live == 1 );
+        CHECK( cleanup_mem.live == 2 );  // operation and frame
+        CHECK( ctx.core.run_once() );    // cleanup: suspends
+        CHECK( !cleaned );
+        CHECK( ctx.core.run_once() );  // cleanup: ends
+        CHECK( cleaned );
+        CHECK( ctx.core.run_once() );  // frees the operation and the object
+        CHECK( !ctx.core.run_once() );
+        CHECK( ctx_mem.live == 0 );
+        CHECK( cleanup_mem.live == 0 );
+        CHECK( obj_mem.live == 0 );
+}
+
+TEST_CASE( "async_arena - objects that fill a ring are all cleaned up" )
+{
+        using namespace async_arena_test;
+        using arena_t = async_arena< task_ctx, circular_buffer_memory< uint16_t > >;
+
+        nd_mem                                          ctx_mem;
+        alignas( std::max_align_t ) uint8_t             buff[1024];
+        circular_buffer_memory< uint16_t >              obj_mem{ buff };
+        task_ctx                                        ctx{ ctx_mem };
+        ll_source< unit, set_value_t() >                destroy_src;
+        std::vector< int >                              log;
+        arena_t                                         arena( ctx, obj_mem );
+        std::vector< arena_t::ptr_type< tracked_obj > > objs;
+
+        for ( ;; ) {
+                auto p = arena.make< tracked_obj >( (int) objs.size(), log, destroy_src );
+                if ( !p )
+                        break;
+                objs.push_back( std::move( p ) );
+        }
+        std::size_t const made = objs.size();
+        REQUIRE( made > 2 );
+        // No free byte is left in the ring.
+        while ( obj_mem.allocate( 1, 1 ) ) {
+        }
+
+        SUBCASE( "dropped in the order they were made" )
+        {
+                for ( auto& p : objs )
+                        p.reset();
+        }
+        SUBCASE( "dropped newest first" )
+        {
+                while ( !objs.empty() )
+                        objs.pop_back();
+        }
+        finish_cleanups( ctx, destroy_src );
+        CHECK( log.size() == made );
+        CHECK( ctx_mem.live == 0 );
+}
+
+TEST_CASE( "async_arena - objects dropped in the order they were made fit a FIFO memory" )
+{
+        using namespace async_arena_test;
+        using arena_t = async_arena< task_ctx, fifo_buffer_memory< uint16_t > >;
+
+        nd_mem                              ctx_mem;
+        alignas( std::max_align_t ) uint8_t buff[1024];
+        fifo_buffer_memory< uint16_t >      obj_mem{ buff };
+        task_ctx                            ctx{ ctx_mem };
+        ll_source< unit, set_value_t() >    destroy_src;
+        std::vector< int >                  log;
+        arena_t                             arena( ctx, obj_mem );
+
+        // Goes around the ring several times with two objects alive.
+        auto old = arena.make< tracked_obj >( 0, log, destroy_src );
+        for ( int i = 1; i <= 50; ++i ) {
+                auto next = arena.make< tracked_obj >( i, log, destroy_src );
+                REQUIRE( next );
+                old = std::move( next );
+                finish_cleanups( ctx, destroy_src );
+                CHECK( log.size() == (std::size_t) i );
+        }
+        old.reset();
+        finish_cleanups( ctx, destroy_src );
+        CHECK( log.size() == 51 );
+        CHECK( obj_mem.used_bytes() == 0 );
+}
+
+TEST_CASE( "async_arena - a cleanup without memory is started again in the next round" )
+{
+        using namespace async_arena_test;
+        using log_t = std::vector< std::string >;
+
+        refusing_mem                    ctx_mem;
+        nd_mem                          obj_mem;
+        task_ctx                        ctx{ ctx_mem };
+        log_t                           log;
+        async_arena< task_ctx, nd_mem > arena( ctx, obj_mem );
+        bool                            stopped = false;
+
+        arena.make< logged_obj >( log, "a" ).reset();
+        arena.make< logged_obj >( log, "b" ).reset();
+        auto stop = arena.async_destroy().connect( _done_receiver{ &stopped } );
+        stop.start();
+
+        int lets = 0;
+        SUBCASE( "for the operation" )
+        {
+        }
+        SUBCASE( "for the frame of the task" )
+        {
+                lets = 1;
+        }
+        for ( int i = 0; i < 3; ++i ) {
+                ctx_mem.lets  = lets;
+                ctx_mem.fails = 1;
+                CHECK( ctx.core.run_once() );  // arena: fails to start the cleanup
+                CHECK( ctx_mem.fails == 0 );
+                CHECK( log.empty() );
+                CHECK( ctx_mem.live == lets );
+                CHECK( obj_mem.live == 2 );
+        }
+
+        CHECK( ctx.core.run_once() );  // arena: starts the cleanup of a
+        CHECK( log.empty() );
+        CHECK( ctx.core.run_once() );  // cleanup of a
+        CHECK( log == log_t{ "a cleaned" } );
+        CHECK( ctx.core.run_once() );  // arena: destroys a, starts the cleanup of b
+        CHECK( log == log_t{ "a cleaned", "a destroyed" } );
+        CHECK( ctx.core.run_once() );  // cleanup of b
+        CHECK( !stopped );
+        CHECK( ctx.core.run_once() );  // arena: destroys b, done
+        CHECK( log == log_t{ "a cleaned", "a destroyed", "b cleaned", "b destroyed" } );
+        CHECK( stopped );
+        CHECK( !ctx.core.run_once() );
+        CHECK( ctx_mem.live == 0 );
+        CHECK( obj_mem.live == 0 );
+}
+
+TEST_CASE( "async_arena - a cleanup that fails or is stopped is started again" )
+{
+        using namespace async_arena_test;
+        using log_t = std::vector< std::string >;
+
+        nd_mem                          mem;
+        task_ctx                        ctx{ mem };
+        log_t                           log;
+        async_arena< task_ctx, nd_mem > arena( ctx, mem );
+
+        arena.make< logged_obj >( log, "a", 1, 1 ).reset();
+        CHECK( ctx.core.run_once() );  // arena: starts the cleanup
+        CHECK( ctx.core.run_once() );  // cleanup: fails
+        CHECK( log == log_t{ "a cleaned" } );
+        CHECK( ctx.core.run_once() );  // arena: starts it again
+        CHECK( mem.live == 3 );        // object, operation, frame
+        CHECK( ctx.core.run_once() );  // cleanup: stops
+        CHECK( log == log_t{ "a cleaned", "a cleaned" } );
+        CHECK( ctx.core.run_once() );  // arena: starts it again
+        CHECK( mem.live == 3 );
+        CHECK( ctx.core.run_once() );  // cleanup: succeeds
+        CHECK( log == log_t{ "a cleaned", "a cleaned", "a cleaned" } );
+        CHECK( ctx.core.run_once() );  // arena: destroys a
+        CHECK( log == log_t{ "a cleaned", "a cleaned", "a cleaned", "a destroyed" } );
+        CHECK( !ctx.core.run_once() );
+        CHECK( mem.live == 0 );
+}
+
+TEST_CASE( "async_arena - a cleanup that completes inside start() runs once" )
+{
+        using namespace async_arena_test;
+        using log_t = std::vector< std::string >;
+
+        nd_mem                          mem;
+        task_ctx                        ctx{ mem };
+        log_t                           log;
+        async_arena< task_ctx, nd_mem > arena( ctx, mem );
+
+        arena.make< sync_cleaned_obj >( &log ).reset();
+        CHECK( ctx.core.run_once() );  // arena: starts the cleanup, which completes
+        CHECK( log == log_t{ "cleaned" } );
+        CHECK( mem.live == 2 );        // object, operation
+        CHECK( ctx.core.run_once() );  // arena: destroys the object
+        CHECK( log == log_t{ "cleaned", "destroyed" } );
+        CHECK( !ctx.core.run_once() );
+        CHECK( mem.live == 0 );
+}
+
+TEST_CASE( "async_arena - a cleanup that fails after another succeeded is started again" )
+{
+        using namespace async_arena_test;
+        using log_t = std::vector< std::string >;
+
+        nd_mem                          mem;
+        task_ctx                        ctx{ mem };
+        log_t                           log;
+        async_arena< task_ctx, nd_mem > arena( ctx, mem );
+
+        arena.make< logged_obj >( log, "a" ).reset();
+        arena.make< logged_obj >( log, "b", 1 ).reset();
+        CHECK( ctx.core.run_once() );  // arena: starts the cleanup of a
+        CHECK( ctx.core.run_once() );  // cleanup of a
+        CHECK( ctx.core.run_once() );  // arena: destroys a, starts the cleanup of b
+        CHECK( ctx.core.run_once() );  // cleanup of b: fails
+        CHECK( ctx.core.run_once() );  // arena: starts it again
+        CHECK( log == log_t{ "a cleaned", "a destroyed", "b cleaned" } );
+        CHECK( ctx.core.run_once() );  // cleanup of b
+        CHECK( ctx.core.run_once() );  // arena: destroys b
+        CHECK(
+            log == log_t{ "a cleaned", "a destroyed", "b cleaned", "b cleaned", "b destroyed" } );
+        CHECK( !ctx.core.run_once() );
+        CHECK( mem.live == 0 );
+}
+
+TEST_CASE( "async_arena - a failed cleanup is followed by a try without memory" )
+{
+        using namespace async_arena_test;
+        using log_t = std::vector< std::string >;
+
+        refusing_mem                    ctx_mem;
+        nd_mem                          obj_mem;
+        task_ctx                        ctx{ ctx_mem };
+        log_t                           log;
+        async_arena< task_ctx, nd_mem > arena( ctx, obj_mem );
+
+        arena.make< logged_obj >( log, "a", 1 ).reset();
+        CHECK( ctx.core.run_once() );  // arena: starts the cleanup
+        CHECK( ctx.core.run_once() );  // cleanup: fails
+        CHECK( ctx_mem.live == 2 );    // operation, frame
+        ctx_mem.fails = 1;
+        CHECK( ctx.core.run_once() );  // arena: frees the failed try, gets no memory
+        CHECK( ctx_mem.live == 0 );
+        CHECK( ctx.core.run_once() );  // arena: starts the cleanup
+        CHECK( ctx_mem.live == 2 );
+        CHECK( ctx.core.run_once() );  // cleanup
+        CHECK( ctx.core.run_once() );  // arena: destroys a
+        CHECK( log == log_t{ "a cleaned", "a cleaned", "a destroyed" } );
+        CHECK( !ctx.core.run_once() );
+        CHECK( ctx_mem.live == 0 );
+        CHECK( obj_mem.live == 0 );
+}
+
+TEST_CASE( "async_arena - other tasks run between the tries of a cleanup" )
+{
+        using namespace async_arena_test;
+        using log_t = std::vector< std::string >;
+
+        nd_mem                          obj_mem;
+        refusing_mem                    ctx_mem;
+        task_ctx                        ctx{ ctx_mem };
+        log_t                           log;
+        async_arena< task_ctx, nd_mem > arena( ctx, obj_mem );
+
+        // Refuses memory until this task has ended.
+        ctx_mem.lets  = 1;
+        ctx_mem.fails = 1000;
+        auto other    = frees_mem( ctx, log, ctx_mem ).connect( _dummy_receiver{} );
+        arena.make< logged_obj >( log, "a" ).reset();
+        other.start();
+        CHECK( ctx.core.run_once() );  // arena: no memory
+        CHECK( ctx.core.run_once() );  // other: suspends
+        CHECK( ctx.core.run_once() );  // arena: no memory
+        CHECK( log.empty() );
+        CHECK( ctx.core.run_once() );  // other: ends
+        CHECK( ctx.core.run_once() );  // arena: starts the cleanup
+        CHECK( ctx.core.run_once() );  // cleanup
+        CHECK( ctx.core.run_once() );  // arena: destroys a
+        CHECK( log == log_t{ "other", "a cleaned", "a destroyed" } );
+        CHECK( !ctx.core.run_once() );
 }
 
 TEST_CASE( "async_arena - copy semantics" )
@@ -16042,7 +16475,7 @@ TEST_CASE( "async_arena - task_holder lifecycle, freed after last ptr dropped" )
 
         // Tick 3: arena.resume() → start_destroy() → holder.stop() called.
         //   request_stop() fires synchronously → stop callback wakes the task → task in queue.
-        //   op-state for holder's _done_src.schedule() is stored in arena memory.
+        //   op-state for holder's _done_src.schedule() is stored in the context's memory.
         ctx.core.run_once();
 
         // Tick 4: task resumes from wait_until_stopped → co_return → set_value on _recv
