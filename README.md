@@ -2169,18 +2169,27 @@ void run_forever(ecor::task_ctx& ctx, pump_queue& q, sensor_handler& h)
 
 ### Writing a handler
 
-Handlers are reached through the `ecor::handle` CPO, which accepts either form:
+`handle()` is a free function next to the handler, found by ADL, or a member of the handler:
 
-- a member function — `auto handle(ecor::task_ctx&, E& ev)`
-- an ADL free function — `auto handle(ecor::task_ctx&, H& handler, E& ev)`
+```cpp
+struct led_handler { int blinks = 0; };
+
+ecor::task<void> handle(ecor::task_ctx& ctx, led_handler& h, int& ev)
+{
+    for (; h.blinks < ev; ++h.blinks) {
+        toggle_led();
+        co_await ecor::suspend;
+    }
+}
+```
 
 Every overload must return the **same** sender type, the one named by the configuration's
 `sender_type`. That is what lets the pump hold a single operation state whatever the event was.
 
 > **A member `handle()` cannot itself be a coroutine returning `ecor::task`.** A task's promise
 > takes the coroutine's *first* argument as its context, and for a member function that argument
-> is `this` — you get an error about the handler having no `query` member. The ADL form has no
-> such restriction. A member may still *return* a task produced by a free or `static` coroutine:
+> is `this` — you get an error about the handler having no `query` member. A member may still
+> *return* a task produced by a free or `static` coroutine:
 
 ```cpp
 struct led_handler
@@ -2198,9 +2207,31 @@ struct led_handler
 };
 ```
 
-A handler may also provide `on_error(err)` and `on_stopped()`; the pump calls them when a
-handler's sender fails or is cancelled, and then carries on with the next event. Without them,
+A handler may also have the hooks `on_error` and `on_stopped`, which the pump calls when a
+handler's sender fails or is cancelled, before it carries on with the next event. Without them,
 the failure of a pushed event is ignored; a call's failure always reaches its caller.
+
+They are free functions or members, too, and can take the event, for all event types or for some.
+Declare the free ones together with the handler; the pump ignores one it sees too late:
+
+```cpp
+struct outgoing { uint8_t id; };
+struct sender_handler { int failed = 0; };
+
+void on_error(sender_handler& h, ecor::task_error err, outgoing& msg) { ++h.failed; }
+void on_error(sender_handler& h, ecor::task_error err) { }  // any other event
+void on_stopped(sender_handler& h) { }
+
+struct member_handler
+{
+    void on_error(ecor::task_error err, outgoing& msg);
+    void on_error(ecor::task_error err);
+    void on_stopped();
+};
+```
+
+`msg` is the object `handle()` got, so the handler may have moved from it. The event is released,
+and a `push_and_wait()` caller gets its answer, only after the hook.
 
 ### Finishing
 

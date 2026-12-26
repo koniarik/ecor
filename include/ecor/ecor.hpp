@@ -9808,6 +9808,56 @@ struct _handle_t
 };
 inline constexpr _handle_t handle{};
 
+template < typename H, typename E, typename... Ev >
+concept _has_member_on_error = requires( H& h, E& e, Ev&... ev ) { h.on_error( e, ev... ); };
+
+template < typename H, typename E, typename... Ev >
+concept _has_adl_on_error = requires( H& h, E& e, Ev&... ev ) { on_error( h, e, ev... ); };
+
+/// CPO invoking a handler's hook for a sender that failed. Users may provide either:
+///  - a member function: `void on_error(Err& err)`
+///  - an ADL free function: `void on_error(H& handler, Err& err)`
+///
+/// Both may take the event as well, `Ev& ev`, as the last argument.
+struct _on_error_t
+{
+        template < typename H, typename E, typename... Ev >
+                requires( _has_member_on_error< H, E, Ev... > || _has_adl_on_error< H, E, Ev... > )
+        ECOR_FORCE_INLINE void operator()( H& h, E& err, Ev&... ev ) const
+        {
+                if constexpr ( _has_member_on_error< H, E, Ev... > )
+                        h.on_error( err, ev... );
+                else
+                        on_error( h, err, ev... );
+        }
+};
+inline constexpr _on_error_t on_error{};
+
+template < typename H, typename... Ev >
+concept _has_member_on_stopped = requires( H& h, Ev&... ev ) { h.on_stopped( ev... ); };
+
+template < typename H, typename... Ev >
+concept _has_adl_on_stopped = requires( H& h, Ev&... ev ) { on_stopped( h, ev... ); };
+
+/// CPO invoking a handler's hook for a sender that was stopped. Users may provide either:
+///  - a member function: `void on_stopped()`
+///  - an ADL free function: `void on_stopped(H& handler)`
+///
+/// Both may take the event as well, `Ev& ev`, as the last argument.
+struct _on_stopped_t
+{
+        template < typename H, typename... Ev >
+                requires( _has_member_on_stopped< H, Ev... > || _has_adl_on_stopped< H, Ev... > )
+        ECOR_FORCE_INLINE void operator()( H& h, Ev&... ev ) const
+        {
+                if constexpr ( _has_member_on_stopped< H, Ev... > )
+                        h.on_stopped( ev... );
+                else
+                        on_stopped( h, ev... );
+        }
+};
+inline constexpr _on_stopped_t on_stopped{};
+
 /// Default `event_pump` configuration. `Ctx` is the task context handed to the handler,
 /// `Sender` the type every `handle()` overload returns.
 ///
@@ -10030,24 +10080,36 @@ struct _pump_handler_recv
         }
 };
 
-/// True when the handler `H` has a hook for the completion `S`.
+/// The hook of `H` for the completion `S` takes the event for at least one of the types `Events`.
+template < typename H, typename S, typename Events >
+inline constexpr bool _event_hook_sig = false;
+
+template < typename H, typename E, typename... Ts >
+inline constexpr bool _event_hook_sig< H, set_error_t( E ), inplace_variant< Ts... > > =
+    ( std::invocable< _on_error_t, H&, E&, Ts& > || ... );
+
+template < typename H, typename... Ts >
+inline constexpr bool _event_hook_sig< H, set_stopped_t(), inplace_variant< Ts... > > =
+    ( std::invocable< _on_stopped_t, H&, Ts& > || ... );
+
+/// True when the handler `H` has a hook for the completion `S` that takes no event.
 template < typename H, typename S >
 inline constexpr bool _pump_hook_sig = false;
 
 template < typename H, typename E >
-inline constexpr bool _pump_hook_sig< H, set_error_t( E ) > =
-    requires( H& h, E& e ) { h.on_error( e ); };
+inline constexpr bool _pump_hook_sig< H, set_error_t( E ) > = std::invocable< _on_error_t, H&, E& >;
 
 template < typename H >
-inline constexpr bool _pump_hook_sig< H, set_stopped_t() > = requires( H& h ) { h.on_stopped(); };
+inline constexpr bool _pump_hook_sig< H, set_stopped_t() > = std::invocable< _on_stopped_t, H& >;
 
 /// True when the handler `H` has a hook for one of the completions `Sigs`.
-template < typename H, typename Sigs >
+template < typename H, typename Sigs, typename Events >
 struct _pump_has_hooks;
 
-template < typename H, typename... S >
-struct _pump_has_hooks< H, completion_signatures< S... > >
-  : std::bool_constant< ( _pump_hook_sig< H, S > || ... || false ) >
+template < typename H, typename... S, typename Events >
+struct _pump_has_hooks< H, completion_signatures< S... >, Events >
+  : std::bool_constant< (
+        (_pump_hook_sig< H, S > || _event_hook_sig< H, S, Events >) || ... || false ) >
 {
 };
 
@@ -10160,23 +10222,46 @@ private:
 
         friend _pump_handler_recv< _call_base, event_pump >;
 
+        /// Calls `f` with the event being handled.
+        template < typename F >
+        ECOR_FORCE_INLINE void _visit_kept( F&& f )
+        {
+                _queue_node& n = *this->_kept;
+                _event_t::_visit_at( n._desc->index, Queue::_payload( n ), f );
+        }
+
         template < typename E >
         void _on_error( E& err )
         {
-                if constexpr ( requires( Handler& h ) { h.on_error( err ); } )
-                        _h.on_error( err );
+                if constexpr ( _event_hook_sig< Handler, set_error_t( E& ), _event_t > )
+                        _visit_kept( [&]< typename Ev >( Ev& ev ) {
+                                if constexpr ( std::invocable< _on_error_t, Handler&, E&, Ev& > )
+                                        ecor::on_error( _h, err, ev );
+                                else if constexpr ( std::invocable< _on_error_t, Handler&, E& > )
+                                        ecor::on_error( _h, err );
+                        } );
+                else if constexpr ( std::invocable< _on_error_t, Handler&, E& > )
+                        ecor::on_error( _h, err );
         }
 
         void _on_stopped()
         {
-                if constexpr ( requires( Handler& h ) { h.on_stopped(); } )
-                        _h.on_stopped();
+                if constexpr ( _event_hook_sig< Handler, set_stopped_t(), _event_t > )
+                        _visit_kept( [&]< typename Ev >( Ev& ev ) {
+                                if constexpr ( std::invocable< _on_stopped_t, Handler&, Ev& > )
+                                        ecor::on_stopped( _h, ev );
+                                else if constexpr ( std::invocable< _on_stopped_t, Handler& > )
+                                        ecor::on_stopped( _h );
+                        } );
+                else if constexpr ( std::invocable< _on_stopped_t, Handler& > )
+                        ecor::on_stopped( _h );
         }
 
         using _handler_recv = _pump_handler_recv<
             _call_base,
             std::conditional_t<
-                _pump_has_hooks< Handler, _sender_completions_t< sender_type, _env > >::value,
+                _pump_has_hooks< Handler, _sender_completions_t< sender_type, _env >, _event_t >::
+                    value,
                 event_pump,
                 void > >;
 
@@ -10202,14 +10287,13 @@ private:
                         _release_handled();
                 }
 
-                if ( _queue_node* n = this->_kept ) {
-                        _event_t::_visit_at(
-                            n->_desc->index, Queue::_payload( *n ), [&]( auto& e ) {
-                                    _op.emplace( [&] {
-                                            return ecor::handle( _ctx, _h, e )
-                                                .connect( _handler_recv{ this } );
-                                    } );
-                            } );
+                if ( this->_kept ) {
+                        _visit_kept( [&]( auto& e ) {
+                                _op.emplace( [&] {
+                                        return ecor::handle( _ctx, _h, e )
+                                            .connect( _handler_recv{ this } );
+                                } );
+                        } );
                         _op->value.start();
                         return;
                 }

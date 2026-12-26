@@ -1,22 +1,22 @@
 """`event_pump`: pumps per program, stoppability, handler kinds, element types, queue flags.
 
 A probe is one translation unit of `pumps` pumps, each draining a queue of its own with `types`
-element types over one opaque memory resource. Every element type is pushed once with
-`try_push()`; a stoppable pump is also asked to `stop()`. The handler returns an immediate
-sender (`imm`), a `task< void >` from a free coroutine (`task`), or that with `on_error()` and
-`on_stopped()` hooks (`hooks`). On a `call` queue the handler completes `push_and_wait()` calls
-as well, and one coroutine per queue makes such a call. `owning=1` makes every element type
-move-only with a destructor. A `derived` queue has one abstract element type, set with
-`derived_elements`, and `types` types derived from it are pushed into it. With `beside`, the
-program also has a queue over the same memory resource that no pump drains: one of the default
-configuration emptied with `try_pop()` (`try`), or one with `pop_api = parking` and a `pop()`
-(`pop`). With `finish=1`, `finish()` and `idle()` are called on every pump. A `parking` queue has
-a `push()` that waits for memory, which the program calls once per queue.
+element types over one opaque memory resource. Every element type is pushed once with `try_push()`;
+a stoppable pump is also asked to `stop()`. The handler returns an immediate sender (`imm`), a
+`task< void >` from a free coroutine (`task`), or that with `on_error()` and `on_stopped()` hooks
+(`hooks`), which take the event in `event_hooks` and differ for each element type. On a `call`
+queue the handler completes `push_and_wait()` calls as well, and one coroutine per queue makes such
+a call. `owning=1` makes every element type move-only with a destructor. A `derived` queue has one
+abstract element type, set with `derived_elements`, and `types` types derived from it are pushed
+into it. With `beside`, the program also has a queue over the same memory resource that no pump
+drains: one of the default configuration emptied with `try_pop()` (`try`), or one with `pop_api =
+parking` and a `pop()` (`pop`). With `finish=1`, `finish()` and `idle()` are called on every pump.
+A `parking` queue has a `push()` that waits for memory, which the program calls once per queue.
 
 Dimensions:
   pumps      1 | 2 | 4 | 8
   stoppable  0 | 1
-  handler    imm | task | hooks
+  handler    imm | task | hooks | event_hooks
   types      1 | 4 | 8 element types per queue
   qcfg       default | closeable | call (a `push_and_wait` set: value and stopped rows for
              `imm`, value, error and stopped rows for a task handler) | derived | parking
@@ -28,7 +28,7 @@ from .common import BLK, IMM_SENDER, Probe, SYS_MEM, TASK_RECV, cell, flash_of, 
 
 NAME = 'pump'
 
-HANDLERS = ('imm', 'task', 'hooks')
+HANDLERS = ('imm', 'task', 'hooks', 'event_hooks')
 QCFGS = ('default', 'closeable', 'call', 'derived', 'parking')
 
 BASE = dict(pumps=1, stoppable=0, handler='imm', types=4, qcfg='default')
@@ -48,6 +48,7 @@ def probes(tier):
                 add(handler=handler, stoppable=stoppable)
                 add(handler=handler, stoppable=stoppable, pumps=8)
         add(handler='hooks', stoppable=1)
+        add(handler='event_hooks', stoppable=1)
         add(qcfg='call', handler='task')
         add(types=8)
         add(handler='task', owning=1)
@@ -63,8 +64,11 @@ def probes(tier):
             for handler in HANDLERS:
                 for stoppable in (0, 1):
                     add(qcfg=qcfg, handler=handler, stoppable=stoppable)
-        for pumps in (1, 8):
-            add(handler='hooks', stoppable=1, pumps=pumps)
+        for handler in ('hooks', 'event_hooks'):
+            for pumps in (1, 8):
+                add(handler=handler, stoppable=1, pumps=pumps)
+            for types in (1, 8):
+                add(handler=handler, types=types)
         for handler in ('imm', 'task'):
             for types in (1, 4, 8):
                 add(handler=handler, types=types, owning=1)
@@ -215,6 +219,17 @@ def source(pumps, stoppable, handler, types, qcfg, owning=0, beside=None,
             w('        {')
             w('                sink( this );')
             w('        }')
+        if handler == 'event_hooks':
+            for i, e in enumerate([f'c{q}'] if derived else [f'e{q}_{i}' for i in range(types)]):
+                w(f'        void on_error( task_error& e, {e}& ev )')
+                w('        {')
+                w('                sink( &e );')
+                w(f'                sink( reinterpret_cast< char const* >( &ev ) + {i} );')
+                w('        }')
+                w(f'        void on_stopped( {e}& ev )')
+                w('        {')
+                w(f'                sink( reinterpret_cast< char const* >( &ev ) + {i} );')
+                w('        }')
         w('};')
         w(f'using pump{q}_t = event_pump< pcfg, q{q}_t, h{q} >;')
     if call_sigs:
@@ -290,7 +305,7 @@ def report(results, headers, w):
     w('')
     w('| handler | stoppable | 1 pump | 2 | 4 | 8 | per pump |')
     w('|---|---:|---:|---:|---:|---:|---:|')
-    for handler in ('imm', 'task', 'hooks'):
+    for handler in HANDLERS:
         for stoppable in (0, 1):
             p = {n: get(handler=handler, stoppable=stoppable, pumps=n) for n in (1, 2, 4, 8)}
             if all(v is None for v in p.values()):
@@ -313,7 +328,7 @@ def report(results, headers, w):
     w('')
     w('| handler | stoppable | 1 type | 4 | 8 | per type |')
     w('|---|---:|---:|---:|---:|---:|')
-    for handler in ('imm', 'task'):
+    for handler in HANDLERS:
         for stoppable in (0, 1):
             t = {n: get(handler=handler, stoppable=stoppable, types=n) for n in (1, 4, 8)}
             if all(v is None for v in t.values()):

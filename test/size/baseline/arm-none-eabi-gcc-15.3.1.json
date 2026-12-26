@@ -1379,6 +1379,38 @@
    339808,
    49420
   ],
+  "pump/pumps=1,stoppable=0,handler=event_hooks,types=1,qcfg=default": [
+   1186,
+   0
+  ],
+  "pump/pumps=1,stoppable=0,handler=event_hooks,types=4,qcfg=call": [
+   2856,
+   0
+  ],
+  "pump/pumps=1,stoppable=0,handler=event_hooks,types=4,qcfg=closeable": [
+   2186,
+   0
+  ],
+  "pump/pumps=1,stoppable=0,handler=event_hooks,types=4,qcfg=default": [
+   2012,
+   0
+  ],
+  "pump/pumps=1,stoppable=0,handler=event_hooks,types=4,qcfg=derived": [
+   1522,
+   0
+  ],
+  "pump/pumps=1,stoppable=0,handler=event_hooks,types=4,qcfg=parking": [
+   2162,
+   0
+  ],
+  "pump/pumps=1,stoppable=0,handler=event_hooks,types=8,qcfg=default": [
+   3056,
+   0
+  ],
+  "pump/pumps=1,stoppable=0,handler=hooks,types=1,qcfg=default": [
+   1154,
+   0
+  ],
   "pump/pumps=1,stoppable=0,handler=hooks,types=4,qcfg=call": [
    2740,
    0
@@ -1397,6 +1429,10 @@
   ],
   "pump/pumps=1,stoppable=0,handler=hooks,types=4,qcfg=parking": [
    2064,
+   0
+  ],
+  "pump/pumps=1,stoppable=0,handler=hooks,types=8,qcfg=default": [
+   2886,
    0
   ],
   "pump/pumps=1,stoppable=0,handler=imm,types=1,qcfg=default": [
@@ -1509,6 +1545,26 @@
   ],
   "pump/pumps=1,stoppable=0,handler=task,types=8,qcfg=derived": [
    1798,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=event_hooks,types=4,qcfg=call": [
+   3124,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=event_hooks,types=4,qcfg=closeable": [
+   2444,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=event_hooks,types=4,qcfg=default": [
+   2278,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=event_hooks,types=4,qcfg=derived": [
+   1788,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=event_hooks,types=4,qcfg=parking": [
+   2428,
    0
   ],
   "pump/pumps=1,stoppable=1,handler=hooks,types=4,qcfg=call": [
@@ -1657,6 +1713,10 @@
   ],
   "pump/pumps=8,stoppable=0,handler=task,types=4,qcfg=derived": [
    7076,
+   0
+  ],
+  "pump/pumps=8,stoppable=1,handler=event_hooks,types=4,qcfg=default": [
+   12652,
    0
   ],
   "pump/pumps=8,stoppable=1,handler=hooks,types=4,qcfg=default": [

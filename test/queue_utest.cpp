@@ -6077,4 +6077,530 @@ TEST_CASE( "event_pump - the event being handled needs room in the buffer, too" 
         CHECK( log.size() == 17 );
 }
 
+namespace
+{
+        /// Base of handlers whose coroutine fails, or waits for a stop with `wait`.
+        struct doomed_handler
+        {
+                std::vector< std::string >* log;
+                bool                        wait = false;
+                void const*                 at   = nullptr;
+        };
+
+        task< void > handle( task_ctx& ctx, doomed_handler& h, auto& ev )
+        {
+                h.at = &ev;
+                h.log->push_back( "handle" );
+                while ( h.wait )
+                        co_await ecor::suspend;
+                std::ignore = ctx;
+                co_yield with_error( task_error::task_unfinished );
+        }
+
+        /// Hooks that take the event for a string and leave it out for any other type.
+        struct mixed_hooks : doomed_handler
+        {
+                void on_error( task_error )
+                {
+                        log->push_back( "error" );
+                }
+                void on_error( task_error, std::string& ev )
+                {
+                        CHECK( at == &ev );
+                        log->push_back( "error:" + ev );
+                }
+                void on_stopped()
+                {
+                        log->push_back( "stopped" );
+                }
+                void on_stopped( std::string& ev )
+                {
+                        CHECK( at == &ev );
+                        log->push_back( "stopped:" + ev );
+                }
+        };
+
+        /// A hook for one event type only.
+        struct string_hook : doomed_handler
+        {
+                void on_error( task_error, std::string& ev )
+                {
+                        log->push_back( "error:" + ev );
+                }
+        };
+
+        struct stopped_hook : doomed_handler
+        {
+                void on_stopped( std::string& ev )
+                {
+                        log->push_back( "stopped:" + ev );
+                }
+        };
+
+        using task_pump_cfg = pump_default_cfg< task_ctx, task< void > >;
+}  // namespace
+
+TEST_CASE( "event_pump - on_error() gets the event, which lives until the pump's next step" )
+{
+        nd_mem                     mem, qmem;
+        task_ctx                   ctx{ mem };
+        q_t                        q{ qmem };
+        std::vector< std::string > log;
+        mixed_hooks                h{ { &log } };
+
+        event_pump< task_pump_cfg, q_t, mixed_hooks& > p{ ctx, q, h };
+        p.start();
+        CHECK( ctx.core.run_once() );  // pump: parks
+
+        CHECK( q.try_push( std::string{ "a" } ) );
+        CHECK( ctx.core.run_once() );  // pump: starts the handler
+        CHECK( log.empty() );
+        CHECK( ctx.core.run_once() );  // handler: fails
+        CHECK( log == std::vector< std::string >{ "handle", "error:a" } );
+        CHECK( qmem.live == 1 );
+        CHECK( ctx.core.run_once() );  // pump: releases the event
+        CHECK( qmem.live == 0 );
+
+        // An event type without a form of its own gets the plain one.
+        log.clear();
+        CHECK( q.try_push( 1 ) );
+        ctx.core.run_n( 3 );
+        CHECK( log == std::vector< std::string >{ "handle", "error" } );
+        CHECK( !ctx.core.run_once() );
+        CHECK( mem.live == 0 );
+}
+
+TEST_CASE( "event_pump - on_stopped() gets the event" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        q_t                        q{ mem };
+        std::vector< std::string > log, slog;
+        mixed_hooks                h{ { &log, true } };
+
+        event_pump< pump_cfg, q_t, mixed_hooks& > p{ ctx, q, h };
+        p.start();
+        CHECK( ctx.core.run_once() );  // pump: parks
+
+        std::vector< std::string > expected;
+        SUBCASE( "a type with a form of its own" )
+        {
+                CHECK( q.try_push( std::string{ "a" } ) );
+                expected = { "handle", "stopped:a" };
+        }
+        SUBCASE( "a type without" )
+        {
+                CHECK( q.try_push( 1 ) );
+                expected = { "handle", "stopped" };
+        }
+        ctx.core.run_n( 3 );  // pump: starts the handler, which suspends
+        CHECK( log == std::vector< std::string >{ "handle" } );
+
+        auto st = p.stop().connect( sig_recv{ &slog, "stop" } );
+        st.start();
+        ctx.core.run_n( 4 );
+        CHECK( log == expected );
+        CHECK( slog == std::vector< std::string >{ "stop:value" } );
+        CHECK( mem.live == 0 );
+}
+
+TEST_CASE( "event_pump - on_stopped() with the event may be the only hook" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        q_t                        q{ mem };
+        std::vector< std::string > log, slog;
+
+        event_pump< pump_cfg, q_t, stopped_hook > p{ ctx, q, stopped_hook{ { &log, true } } };
+        p.start();
+        CHECK( q.try_push( std::string{ "a" } ) );
+        ctx.core.run_n( 4 );
+        auto st = p.stop().connect( sig_recv{ &slog, "stop" } );
+        st.start();
+        ctx.core.run_n( 4 );
+        CHECK( log == std::vector< std::string >{ "handle", "stopped:a" } );
+        CHECK( slog == std::vector< std::string >{ "stop:value" } );
+}
+
+namespace
+{
+        enum hook_form : unsigned
+        {
+                member_plain = 1,
+                member_event = 2,
+                free_plain   = 4,
+                free_event   = 8,
+        };
+
+        /// Has the forms of `on_error` in `E` and those of `on_stopped` in `S`; the ones with the
+        /// event are for a string only.
+        template < unsigned E, unsigned S >
+        struct chosen_hooks : doomed_handler
+        {
+                void on_error( task_error )
+                        requires( ( E & member_plain ) != 0 )
+                {
+                        log->push_back( "member" );
+                }
+                void on_error( task_error, std::string& ev )
+                        requires( ( E & member_event ) != 0 )
+                {
+                        log->push_back( "member:" + ev );
+                }
+                void on_stopped()
+                        requires( ( S & member_plain ) != 0 )
+                {
+                        log->push_back( "member" );
+                }
+                void on_stopped( std::string& ev )
+                        requires( ( S & member_event ) != 0 )
+                {
+                        log->push_back( "member:" + ev );
+                }
+        };
+
+        template < unsigned E, unsigned S >
+                requires( ( E & free_plain ) != 0 )
+        void on_error( chosen_hooks< E, S >& h, task_error )
+        {
+                h.log->push_back( "free" );
+        }
+        template < unsigned E, unsigned S >
+                requires( ( E & free_event ) != 0 )
+        void on_error( chosen_hooks< E, S >& h, task_error, std::string& ev )
+        {
+                h.log->push_back( "free:" + ev );
+        }
+        template < unsigned E, unsigned S >
+                requires( ( S & free_plain ) != 0 )
+        void on_stopped( chosen_hooks< E, S >& h )
+        {
+                h.log->push_back( "free" );
+        }
+        template < unsigned E, unsigned S >
+                requires( ( S & free_event ) != 0 )
+        void on_stopped( chosen_hooks< E, S >& h, std::string& ev )
+        {
+                h.log->push_back( "free:" + ev );
+        }
+
+        /// What a pump logs for the event `ev`, whose handler fails or, with `stop`, is stopped.
+        template < typename Handler, typename Event >
+        std::vector< std::string > logged_hooks( Event ev, bool stop )
+        {
+                nd_mem                     mem;
+                task_ctx                   ctx{ mem };
+                q_t                        q{ mem };
+                std::vector< std::string > log, slog;
+
+                event_pump< pump_cfg, q_t, Handler > p{ ctx, q, Handler{ { &log, stop } } };
+                p.start();
+                CHECK( q.try_push( std::move( ev ) ) );
+                ctx.core.run_n( 8 );
+                auto st = p.stop().connect( sig_recv{ &slog, "stop" } );
+                st.start();
+                ctx.core.run_n( 8 );
+                CHECK( slog == std::vector< std::string >{ "stop:value" } );
+                CHECK( mem.live == 0 );
+                return log;
+        }
+
+        /// Checks a handler whose only hook has the forms in `Forms`.
+        template < unsigned Forms >
+        void check_hook_choice()
+        {
+                CAPTURE( Forms );
+                std::vector< std::string > for_int{ "handle" };
+                if ( Forms & member_plain )
+                        for_int.push_back( "member" );
+                else if ( Forms & free_plain )
+                        for_int.push_back( "free" );
+
+                std::vector< std::string > for_string{ "handle" };
+                if ( Forms & member_event )
+                        for_string.push_back( "member:a" );
+                else if ( Forms & free_event )
+                        for_string.push_back( "free:a" );
+                else
+                        for_string = for_int;
+
+                std::string const a = "a";
+                CHECK( logged_hooks< chosen_hooks< Forms, 0 > >( 1, false ) == for_int );
+                CHECK( logged_hooks< chosen_hooks< Forms, 0 > >( a, false ) == for_string );
+                CHECK( logged_hooks< chosen_hooks< 0, Forms > >( 1, true ) == for_int );
+                CHECK( logged_hooks< chosen_hooks< 0, Forms > >( a, true ) == for_string );
+        }
+}  // namespace
+
+TEST_CASE( "event_pump - a hook with the event comes first, then a member before a free function" )
+{
+        []< unsigned... Forms >( std::integer_sequence< unsigned, Forms... > ) {
+                ( check_hook_choice< Forms >(), ... );
+        }( std::make_integer_sequence< unsigned, 16 >{} );
+}
+
+TEST_CASE( "event_pump - a hook for one event type is not called for another" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        q_t                        q{ mem };
+        std::vector< std::string > log;
+
+        event_pump< task_pump_cfg, q_t, string_hook > p{ ctx, q, string_hook{ { &log } } };
+        p.start();
+        CHECK( q.try_push( 1 ) );
+        CHECK( q.try_push( std::string{ "b" } ) );
+        ctx.core.run_n( 16 );
+        CHECK( log == std::vector< std::string >{ "handle", "handle", "error:b" } );
+        CHECK( mem.live == 0 );
+}
+
+namespace
+{
+        /// Completes with an error the receiver may only read.
+        struct const_error_sender
+        {
+                using sender_concept = sender_t;
+                using completion_signatures =
+                    ecor::completion_signatures< set_value_t(), set_error_t( task_error const& ) >;
+
+                template < receiver R >
+                struct op
+                {
+                        using operation_state_concept = operation_state_t;
+
+                        R recv;
+
+                        void start()
+                        {
+                                static constexpr task_error err = task_error::task_unfinished;
+                                recv.set_error( err );
+                        }
+                };
+
+                template < receiver R >
+                op< R > connect( R r ) const
+                {
+                        return { std::move( r ) };
+                }
+        };
+
+        /// Hooks of which the one with the event accepts only a const error.
+        struct const_error_hooks
+        {
+                std::vector< std::string >* log;
+
+                void on_error( task_error const&, int& ev )
+                {
+                        log->push_back( "error:" + std::to_string( ev ) );
+                }
+                void on_error( task_error&, int& ) = delete;
+                void on_error( task_error const& )
+                {
+                        log->push_back( "error" );
+                }
+        };
+
+        const_error_sender handle( task_ctx&, const_error_hooks&, int& )
+        {
+                return {};
+        }
+}  // namespace
+
+TEST_CASE( "event_pump - a hook that takes the event may require a const error" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        hook_q                     q{ mem };
+        std::vector< std::string > log;
+
+        event_pump< pump_default_cfg< task_ctx, const_error_sender >, hook_q, const_error_hooks > p{
+            ctx, q, const_error_hooks{ &log } };
+        p.start();
+        CHECK( q.try_push( 1 ) );
+        ctx.core.run_n( 8 );
+        CHECK( log == std::vector< std::string >{ "error:1" } );
+        CHECK( mem.live == 0 );
+}
+
+namespace
+{
+        /// Task memory that refuses beyond `limit` live blocks.
+        struct limited_mem : nd_mem
+        {
+                int limit = 0;
+
+                void* allocate( std::size_t bytes, std::size_t align )
+                {
+                        return live == limit ? nullptr : nd_mem::allocate( bytes, align );
+                }
+        };
+
+        /// Pushes an event again when its coroutine got no memory, and then grants some.
+        struct retrying_handler
+        {
+                std::vector< std::string >* log;
+                q_t*                        q;
+                limited_mem*                mem;
+
+                void on_error( task_error err, std::string& ev )
+                {
+                        CHECK( err == task_error::task_allocation_failure );
+                        log->push_back( "retry:" + ev );
+                        mem->limit = 1;
+                        CHECK( q->try_push( std::move( ev ) ) );
+                }
+        };
+
+        task< void > handle( task_ctx& ctx, retrying_handler&, int& )
+        {
+                std::ignore = ctx;
+                co_return;
+        }
+
+        task< void > handle( task_ctx& ctx, retrying_handler& h, std::string& ev )
+        {
+                h.log->push_back( "done:" + ev );
+                std::ignore = ctx;
+                co_return;
+        }
+}  // namespace
+
+TEST_CASE( "event_pump - on_error() can push an event again whose coroutine got no memory" )
+{
+        nd_mem                     qmem;
+        limited_mem                mem;
+        task_ctx                   ctx{ mem };
+        q_t                        q{ qmem };
+        std::vector< std::string > log;
+
+        event_pump< task_pump_cfg, q_t, retrying_handler > p{
+            ctx, q, retrying_handler{ &log, &q, &mem } };
+        p.start();
+        CHECK( ctx.core.run_once() );  // pump: parks
+
+        CHECK( q.try_push( std::string{ "a" } ) );
+        CHECK( ctx.core.run_once() );  // pump: starts the handler, which fails at once
+        CHECK( log == std::vector< std::string >{ "retry:a" } );
+        CHECK( q.size() == 1 );
+        CHECK( ctx.core.run_once() );  // pump: releases the event, takes the next
+        CHECK( ctx.core.run_once() );  // pump: starts the handler
+        CHECK( ctx.core.run_once() );  // handler
+        CHECK( log == std::vector< std::string >{ "retry:a", "done:a" } );
+        CHECK( ctx.core.run_once() );  // pump: releases the event
+        CHECK( qmem.live == 0 );
+        CHECK( mem.live == 0 );
+}
+
+namespace
+{
+        /// Leaves a mark in a call's object when its handler fails.
+        struct call_hooks : doomed_handler
+        {
+                void on_error( task_error, req& ev )
+                {
+                        CHECK( at == &ev );
+                        ev.reply = -1;
+                        log->push_back( "hook" );
+                }
+        };
+}  // namespace
+
+TEST_CASE( "event_pump - on_error() gets a call's own object before the caller its error" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        call_q                     q{ mem };
+        std::vector< std::string > log;
+
+        event_pump< task_pump_cfg, call_q, call_hooks > p{ ctx, q, call_hooks{ { &log } } };
+        p.start();
+        CHECK( ctx.core.run_once() );  // pump: parks
+
+        req  r{ .id = 5 };
+        auto op = q.push_and_wait( r ).connect( call_recv{ &log, "c" } );
+        op.start();
+        CHECK( ctx.core.run_once() );  // pump: starts the handler
+        CHECK( ctx.core.run_once() );  // handler: fails
+        CHECK( log == std::vector< std::string >{ "handle", "hook", "c:error" } );
+        CHECK( r.reply == -1 );
+        CHECK( ctx.core.run_once() );  // pump: parks again
+        CHECK( mem.live == 0 );
+}
+
+namespace
+{
+        struct derived_hooks : doomed_handler
+        {
+                void on_error( task_error, de_base& ev )
+                {
+                        CHECK( at == &ev );
+                        log->push_back( "error:" + std::to_string( ev.id() ) );
+                }
+        };
+}  // namespace
+
+TEST_CASE( "event_pump - on_error() gets an event of a derived type as its base" )
+{
+        using queue = async_queue< de_cfg, de_base >;
+
+        nd_mem                     mem;
+        de_mem                     qmem;
+        task_ctx                   ctx{ mem };
+        queue                      q{ qmem };
+        std::vector< std::string > log;
+        int                        destroyed = 0;
+
+        event_pump< task_pump_cfg, queue, derived_hooks > p{ ctx, q, derived_hooks{ { &log } } };
+        p.start();
+        CHECK( ctx.core.run_once() );  // pump: parks
+
+        CHECK( q.try_push( de_derived{ &destroyed, 1, 2 } ) );
+        CHECK( ctx.core.run_once() );  // pump: starts the handler
+        CHECK( ctx.core.run_once() );  // handler: fails
+        CHECK( log == std::vector< std::string >{ "handle", "error:1" } );
+        CHECK( destroyed == 0 );
+        CHECK( ctx.core.run_once() );  // pump: releases the event
+        CHECK( destroyed == 1 );
+        CHECK( qmem.live == 0 );
+}
+
+namespace
+{
+        /// Takes its event over and then fails.
+        struct taking_handler
+        {
+                std::vector< std::string >* log;
+
+                void on_error( task_error, std::unique_ptr< int >& ev )
+                {
+                        log->push_back( ev ? "there" : "moved" );
+                }
+        };
+
+        task< void > handle( task_ctx& ctx, taking_handler&, std::unique_ptr< int >& ev )
+        {
+                auto taken  = std::move( ev );
+                std::ignore = ctx;
+                co_yield with_error( task_error::task_unfinished );
+        }
+}  // namespace
+
+TEST_CASE( "event_pump - on_error() may get an event its handler has moved from" )
+{
+        using queue = async_queue< nd_cfg, std::unique_ptr< int > >;
+
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        queue                      q{ mem };
+        std::vector< std::string > log;
+
+        event_pump< task_pump_cfg, queue, taking_handler > p{ ctx, q, taking_handler{ &log } };
+        p.start();
+        CHECK( q.try_push( std::make_unique< int >( 1 ) ) );
+        ctx.core.run_n( 8 );
+        CHECK( log == std::vector< std::string >{ "moved" } );
+        CHECK( mem.live == 0 );
+}
+
 }  // namespace ecor
