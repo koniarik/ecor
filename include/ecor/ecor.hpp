@@ -3691,7 +3691,7 @@ struct schedulable : zll::ll_base< schedulable >
                 static_cast< D& >( item )._resume();
         }
 
-private:
+protected:
         resume_fn _resume_fn;
 };
 
@@ -10063,7 +10063,8 @@ struct event_pump
         event_pump( event_pump const& )            = delete;
         event_pump& operator=( event_pump const& ) = delete;
 
-        /// Precondition: no handler is running — await the sender from `stop()` first.
+        /// Precondition: no handler is running and no event is being released, as when `idle()` is
+        /// true or the sender from `stop()` has completed.
         ///
         /// A running handler's operation state lives inside the pump, so destroying the pump
         /// would destroy that handler's coroutine at an arbitrary suspension point, without it
@@ -10086,9 +10087,25 @@ struct event_pump
         }
 
         /// Begin draining. The pump does not touch the queue until the next `task_core` tick.
+        /// To be called once.
         void start()
         {
                 _reschedule();
+        }
+
+        /// Take no more events, for good. A running handler ends normally, and an event already
+        /// taken is still handled; events left in the queue stay there.
+        void finish() noexcept
+        {
+                this->_resume_fn = &_resume_finished;
+                zll::detach( static_cast< _queue_link& >( *this ) );
+        }
+
+        /// True when no handler is running and no event is taken. Once true after `finish()`, it
+        /// stays true.
+        [[nodiscard]] bool idle() const noexcept
+        {
+                return !_op && !this->_kept;
         }
 
 private:
@@ -10140,12 +10157,15 @@ private:
         /// the stop request through its environment.
         void _resume()
         {
-                // Whatever was in flight has completed by the time the pump is scheduled
-                // again; a handler that finished also releases the event it was given.
-                if ( _op ) {
-                        _op.reset();
-                        if ( this->_kept )
-                                _q._release_kept( *std::exchange( this->_kept, nullptr ) );
+                // Releasing an event may admit a producer whose receiver calls `finish()`.
+                if constexpr ( Queue::_traits::producers_park ) {
+                        if ( _op ) {
+                                _release_handled();
+                                this->resume();
+                                return;
+                        }
+                } else {
+                        _release_handled();
                 }
 
                 if ( _queue_node* n = this->_kept ) {
@@ -10168,6 +10188,31 @@ private:
                 if ( !_q._park_consumer( *this ) )
                         if constexpr ( _closeable )
                                 _queue_done = true;
+        }
+
+        /// Takes the place of `_resume()` after `finish()`: never parks on the queue.
+        static void _resume_finished( schedulable& s )
+        {
+                auto& self = static_cast< event_pump& >( s );
+                self._release_handled();
+                if ( self._kept )
+                        self._resume();
+                else
+                        (void) self._stopping( true );
+        }
+
+        /// Whatever was in flight has completed by the time the pump is scheduled again; a handler
+        /// that finished also releases the event it was given.
+        void _release_handled()
+        {
+                if ( _op ) {
+                        _op.reset();
+                        // Held until released: `idle()` must be false for code that runs in there.
+                        if ( _queue_node* n = this->_kept ) {
+                                _q._release_kept( *n );
+                                this->_kept = nullptr;
+                        }
+                }
         }
 
         [[nodiscard]] bool _queue_closed() const noexcept

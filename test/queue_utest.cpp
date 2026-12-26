@@ -27,6 +27,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -2178,6 +2179,261 @@ namespace
             event_pump< pump_default_cfg< task_ctx, task< void > >, hook_q, Handler >;
 }  // namespace
 
+namespace
+{
+        using finish_pump_t =
+            event_pump< pump_default_cfg< task_ctx, task< void > >, q_t, rec_handler& >;
+
+        /// Handler that calls `finish` before it suspends.
+        struct finishing_handler
+        {
+                std::function< void() > finish;
+                int                     handled = 0;
+        };
+
+        task< void > handle( task_ctx& ctx, finishing_handler& h, int& )
+        {
+                h.finish();
+                co_await ecor::suspend;
+                ++h.handled;
+                std::ignore = ctx;
+        }
+
+        using self_finishing_pump_t =
+            event_pump< pump_default_cfg< task_ctx, task< void > >, hook_q, finishing_handler& >;
+}  // namespace
+
+TEST_CASE( "event_pump - finish() of a waiting pump leaves later events in the queue" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        q_t                        q{ mem };
+        std::vector< std::string > log;
+        rec_handler                h{ &log };
+
+        finish_pump_t p{ ctx, q, h };
+        CHECK( p.idle() );
+        p.start();
+        CHECK( ctx.core.run_once() );  // pump: parks
+        CHECK( p.idle() );
+
+        p.finish();
+        CHECK( p.idle() );
+        CHECK( q.try_push( 1 ) );
+        CHECK( p.idle() );
+        CHECK( !ctx.core.run_once() );
+        CHECK( q.size() == 1 );
+        CHECK( log.empty() );
+}
+
+TEST_CASE( "event_pump - finish() lets the running handler end and takes no further event" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        q_t                        q{ mem };
+        std::vector< std::string > log;
+        rec_handler                h{ &log };
+
+        finish_pump_t p{ ctx, q, h };
+        p.start();
+        CHECK( ctx.core.run_once() );  // pump: parks
+        CHECK( q.try_push( 1 ) );
+        CHECK( q.try_push( 2 ) );
+        CHECK( ctx.core.run_once() );  // pump: starts the handler of 1
+        CHECK( ctx.core.run_once() );  // handler: suspends
+        CHECK( log == std::vector< std::string >{ "int:1" } );
+
+        p.finish();
+        CHECK( !p.idle() );
+        CHECK( ctx.core.run_once() );  // handler: ends
+        CHECK( log == std::vector< std::string >{ "int:1", "int-done:1" } );
+        CHECK( !p.idle() );
+        CHECK( ctx.core.run_once() );  // pump: releases the event
+        CHECK( p.idle() );
+        CHECK( !ctx.core.run_once() );
+        CHECK( log == std::vector< std::string >{ "int:1", "int-done:1" } );
+        CHECK( q.size() == 1 );
+        CHECK( mem.live == 1 );
+}
+
+TEST_CASE( "event_pump - an event taken before finish() is still handled" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        q_t                        q{ mem };
+        std::vector< std::string > log;
+        rec_handler                h{ &log };
+
+        // Stoppable, so that the handler would see a stop request.
+        pump_t p{ ctx, q, h };
+        p.start();
+        CHECK( ctx.core.run_once() );  // pump: parks
+        CHECK( q.try_push( 7 ) );
+        CHECK( q.empty() );
+        CHECK( q.try_push( 8 ) );
+
+        p.finish();
+        CHECK( !p.idle() );
+        CHECK( ctx.core.run_once() );  // pump: starts the handler
+        CHECK( ctx.core.run_once() );  // handler: suspends
+        CHECK( ctx.core.run_once() );  // handler: ends
+        CHECK( ctx.core.run_once() );  // pump: releases the event
+        CHECK( p.idle() );
+        CHECK( log == std::vector< std::string >{ "int:7", "int-done:7" } );
+        CHECK( !ctx.core.run_once() );
+        CHECK( h.stopped == 0 );
+        CHECK( q.size() == 1 );
+}
+
+TEST_CASE( "event_pump - a handler may call finish() on its own pump" )
+{
+        nd_mem            mem;
+        task_ctx          ctx{ mem };
+        hook_q            q{ mem };
+        finishing_handler h;
+
+        self_finishing_pump_t p{ ctx, q, h };
+        h.finish = [&] {
+                p.finish();
+        };
+        p.start();
+        CHECK( ctx.core.run_once() );  // pump: parks
+        CHECK( q.try_push( 1 ) );
+        CHECK( q.try_push( 2 ) );
+        CHECK( ctx.core.run_once() );  // pump: starts the handler of 1
+        CHECK( ctx.core.run_once() );  // handler: finishes the pump, suspends
+        CHECK( ctx.core.run_once() );  // handler: ends
+        CHECK( h.handled == 1 );
+        CHECK( ctx.core.run_once() );  // pump: releases the event
+        CHECK( p.idle() );
+        CHECK( !ctx.core.run_once() );
+        CHECK( h.handled == 1 );
+        CHECK( q.size() == 1 );
+}
+
+TEST_CASE( "event_pump - finish() before the first tick takes nothing" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        q_t                        q{ mem };
+        std::vector< std::string > log;
+        rec_handler                h{ &log };
+
+        CHECK( q.try_push( 1 ) );
+        finish_pump_t p{ ctx, q, h };
+        p.start();
+        p.finish();
+        CHECK( ctx.core.run_once() );  // pump
+        CHECK( !ctx.core.run_once() );
+        CHECK( p.idle() );
+        CHECK( q.size() == 1 );
+        CHECK( log.empty() );
+}
+
+TEST_CASE( "event_pump - after finish() the other pump of a queue takes every event" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        q_t                        q{ mem };
+        std::vector< std::string > log1, log2;
+        rec_handler                h1{ &log1 }, h2{ &log2 };
+
+        finish_pump_t p1{ ctx, q, h1 };
+        finish_pump_t p2{ ctx, q, h2 };
+        p1.start();
+        p2.start();
+        CHECK( ctx.core.run_once() );  // p1: parks
+        CHECK( ctx.core.run_once() );  // p2: parks
+
+        p1.finish();
+        CHECK( q.try_push( std::string{ "a" } ) );
+        CHECK( q.try_push( std::string{ "b" } ) );
+        CHECK( ctx.core.run_once() );  // p2: starts the handler of a
+        CHECK( ctx.core.run_once() );  // handler
+        CHECK( ctx.core.run_once() );  // p2: releases a, takes b
+        CHECK( ctx.core.run_once() );  // p2: starts the handler of b
+        CHECK( ctx.core.run_once() );  // handler
+        CHECK( ctx.core.run_once() );  // p2: releases b, parks
+        CHECK( !ctx.core.run_once() );
+        CHECK( log1.empty() );
+        CHECK( log2 == std::vector< std::string >{ "str:a", "str:b" } );
+        CHECK( mem.live == 0 );
+}
+
+TEST_CASE( "event_pump - finish() after stop() keeps the stop() sender completing" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        q_t                        q{ mem };
+        std::vector< std::string > log, slog;
+        rec_handler                h{ &log };
+
+        pump_t p{ ctx, q, h };
+        p.start();
+        CHECK( ctx.core.run_once() );  // pump: parks
+        auto st = p.stop().connect( sig_recv{ &slog, "stop" } );
+        st.start();
+        p.finish();
+        CHECK( slog.empty() );
+        CHECK( ctx.core.run_once() );  // pump
+        CHECK( !ctx.core.run_once() );
+        CHECK( p.idle() );
+        CHECK( slog == std::vector< std::string >{ "stop:value" } );
+        CHECK( log.empty() );
+}
+
+TEST_CASE( "event_pump - stop() after finish() reaches the handler of an event already taken" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        q_t                        q{ mem };
+        std::vector< std::string > log, slog;
+        rec_handler                h{ &log };
+
+        pump_t p{ ctx, q, h };
+        p.start();
+        CHECK( ctx.core.run_once() );  // pump: parks
+        CHECK( q.try_push( 7 ) );
+
+        p.finish();
+        auto st = p.stop().connect( sig_recv{ &slog, "stop" } );
+        st.start();
+        CHECK( ctx.core.run_once() );  // pump: starts the handler
+        CHECK( ctx.core.run_once() );  // handler: sees the stop
+        CHECK( slog.empty() );
+        CHECK( ctx.core.run_once() );  // pump: releases the event
+        CHECK( log == std::vector< std::string >{ "int:7" } );
+        CHECK( h.stopped == 1 );
+        CHECK( slog == std::vector< std::string >{ "stop:value" } );
+        CHECK( p.idle() );
+        CHECK( !ctx.core.run_once() );
+        CHECK( mem.live == 0 );
+}
+
+TEST_CASE( "event_pump - close() does not wait for a finished pump" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        q_t                        q{ mem };
+        std::vector< std::string > log, close_log;
+        rec_handler                h{ &log };
+
+        finish_pump_t p{ ctx, q, h };
+        p.start();
+        CHECK( ctx.core.run_once() );  // pump: parks
+        p.finish();
+        CHECK( q.try_push( 1 ) );
+
+        auto close_op = q.close().connect( sig_recv{ &close_log, "c" } );
+        close_op.start();
+        CHECK( close_log.empty() );
+        CHECK( q.try_pop() );
+        CHECK( close_log == std::vector< std::string >{ "c:value" } );
+        CHECK( !ctx.core.run_once() );
+        CHECK( p.idle() );
+        CHECK( log.empty() );
+}
+
 TEST_CASE( "event_pump - keeps its own handler, or refers to one given as a reference type" )
 {
         static_assert(
@@ -3741,6 +3997,42 @@ TEST_CASE(
         CHECK( !ctx.core.run_once() );  // the pump found the queue closed and stays idle
 }
 
+TEST_CASE( "event_pump - finish() answers the running call and leaves the next one queued" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        call_q                     q{ mem };
+        std::vector< std::string > hlog1, hlog2, clog;
+        call_handler               h1{ &hlog1 }, h2{ &hlog2 };
+
+        call_pump_t p1{ ctx, q, h1 };
+        p1.start();
+        CHECK( ctx.core.run_once() );  // p1: parks
+
+        int  one = 1, two = 2;
+        auto a = q.push_and_wait( one ).connect( call_recv{ &clog, "a" } );
+        a.start();
+        auto b = q.push_and_wait( two ).connect( call_recv{ &clog, "b" } );
+        b.start();
+        CHECK( ctx.core.run_once() );  // p1: starts the handler of a
+        CHECK( ctx.core.run_once() );  // handler: suspends
+        p1.finish();
+        CHECK( ctx.core.run_once() );  // handler: ends
+        CHECK( clog == std::vector< std::string >{ "a:value" } );
+        CHECK( !p1.idle() );
+        CHECK( ctx.core.run_once() );  // p1
+        CHECK( p1.idle() );
+        CHECK( !ctx.core.run_once() );
+        CHECK( q.size() == 1 );
+
+        call_pump_t p2{ ctx, q, h2 };
+        p2.start();
+        ctx.core.run_n( 8 );
+        CHECK( clog == std::vector< std::string >{ "a:value", "b:value" } );
+        CHECK( hlog1 == std::vector< std::string >{ "int:1 start", "int:1 done" } );
+        CHECK( hlog2 == std::vector< std::string >{ "int:2 start", "int:2 done" } );
+}
+
 TEST_CASE( "event_pump - two pumps share a queue with calls" )
 {
         nd_mem                     mem;
@@ -5237,6 +5529,59 @@ TEST_CASE( "event_pump - stop() completes after the kept item of a plain queue i
         ctx.core.run_n( 8 );
         CHECK( log == std::vector< std::string >{ "start:1", "done:1" } );
         CHECK( live_at_stop == 0 );
+}
+
+namespace
+{
+        struct finish_recv
+        {
+                using receiver_concept = receiver_t;
+
+                kept_pump_t* pump;
+                bool*        idle;
+
+                void set_value() noexcept
+                {
+                        pump->finish();
+                        *idle = pump->idle();
+                }
+
+                [[nodiscard]] empty_env get_env() const noexcept
+                {
+                        return {};
+                }
+        };
+}  // namespace
+
+TEST_CASE( "event_pump - finish() from a producer that the pump's own release admits" )
+{
+        nd_mem                           tmem;
+        task_ctx                         ctx{ tmem };
+        de_mem                           mem;
+        kept_q                           q{ mem };
+        ll_source< unit, set_value_t() > gate;
+        std::vector< std::string >       log;
+        kept_handler                     h{ &gate, &log };
+        kept_pump_t                      p{ ctx, q, h };
+        bool                             idle_inside = true;
+        mem.limit                                    = 1;
+        p.start();
+        CHECK( ctx.core.run_once() );  // pump: parks
+
+        CHECK( q.try_push( 1 ) );
+        CHECK( ctx.core.run_once() );  // pump: starts the handler of 1
+        CHECK( ctx.core.run_once() );  // handler: waits for the gate
+        auto op2 = q.push( 2 ).connect( finish_recv{ &p, &idle_inside } );
+        op2.start();
+
+        open_gate( gate );
+        CHECK( ctx.core.run_once() );  // handler: ends
+        CHECK( ctx.core.run_once() );  // pump: releases 1, which admits 2
+        CHECK( !idle_inside );
+        CHECK( p.idle() );
+        CHECK( !ctx.core.run_once() );
+        CHECK( q.size() == 1 );
+        CHECK( log == std::vector< std::string >{ "start:1", "done:1" } );
 }
 
 TEST_CASE(

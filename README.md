@@ -2164,6 +2164,20 @@ A handler may also provide `on_error(err)` and `on_stopped()`; the pump calls th
 handler's sender fails or is cancelled, and then carries on with the next event. Without them,
 the failure of a pushed event is ignored; a call's failure always reaches its caller.
 
+### Finishing
+
+A pump must not be destroyed while its handler runs. `finish()` makes it take no more events, for
+good, and `idle()` tells when the running handler has ended:
+
+```cpp
+void shut_down(ecor::task_ctx& ctx, auto& pump)
+{
+    pump.finish();
+    while (!pump.idle())
+        ctx.core.run_once();
+}
+```
+
 ### Stopping
 
 `stop()` is opt-in, like the queue's flags, and is the most expensive one in the library:

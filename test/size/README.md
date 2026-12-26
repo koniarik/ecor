@@ -22,7 +22,7 @@ Each module in `scenarios/` is a family with its dimensions in its docstring:
 |---|---|
 | `queue` | every `async_queue` configuration; element types, owning types, queues on one memory, queues that differ in their pop or push API or element ownership (`mix`) |
 | `queue_memory` | a queue over `circular_buffer_memory` and over `fifo_buffer_memory`, by index type; element types, queues, `sizeof` |
-| `pump` | pumps per program, stoppability, handler kinds, element types, owning and derived element types, queue flags, a queue no pump drains beside the pumped one (`beside`) |
+| `pump` | pumps per program, stoppability, handler kinds, element types, owning and derived element types, queue flags, a queue no pump drains beside the pumped one (`beside`), `finish()` and `idle()` (`finish`) |
 | `task` | task configurations, value types, coroutines, awaits per coroutine, what is awaited |
 | `coroutine` | the fixed cost of one coroutine function, as the slope between 1 and 16 coroutines |
 | `awaited` | one coroutine awaiting 1 to 8 sources or child tasks of one or of distinct value types |

@@ -10,7 +10,8 @@ move-only with a destructor. A `derived` queue has one abstract element type, se
 `derived_elements`, and `types` types derived from it are pushed into it. With `beside`, the
 program also has a queue over the same memory resource that no pump drains: one of the default
 configuration emptied with `try_pop()` (`try`), or one with `pop_api = parking` and a `pop()`
-(`pop`).
+(`pop`). With `finish=1`, `finish()` and `idle()` are called on every pump. A `parking` queue has
+a `push()` that waits for memory, which the program calls once per queue.
 
 Dimensions:
   pumps      1 | 2 | 4 | 8
@@ -18,16 +19,17 @@ Dimensions:
   handler    imm | task | hooks
   types      1 | 4 | 8 element types per queue
   qcfg       default | closeable | call (a `push_and_wait` set: value and stopped rows for
-             `imm`, value, error and stopped rows for a task handler) | derived
+             `imm`, value, error and stopped rows for a task handler) | derived | parking
   owning     0 | 1, given only when 1
   beside     try | pop, given only when set
+  finish     0 | 1, given only when 1
 """
 from .common import BLK, IMM_SENDER, Probe, SYS_MEM, TASK_RECV, cell, flash_of, key_of
 
 NAME = 'pump'
 
 HANDLERS = ('imm', 'task', 'hooks')
-QCFGS = ('default', 'closeable', 'call', 'derived')
+QCFGS = ('default', 'closeable', 'call', 'derived', 'parking')
 
 BASE = dict(pumps=1, stoppable=0, handler='imm', types=4, qcfg='default')
 
@@ -71,10 +73,15 @@ def probes(tier):
             add(handler=handler, pumps=8, qcfg='derived')
     for beside in ('try', 'pop'):
         add(beside=beside)
+    for handler in ('imm', 'task'):
+        for pumps in (1, 8):
+            add(handler=handler, pumps=pumps, finish=1)
+        add(handler=handler, stoppable=1, finish=1)
     return list(out.values())
 
 
-def source(pumps, stoppable, handler, types, qcfg, owning=0, beside=None):
+def source(pumps, stoppable, handler, types, qcfg, owning=0, beside=None,
+           finish=0):
     derived = qcfg == 'derived'
     sender_sigs = 'set_value_t(), set_stopped_t()'
     call_sigs = None
@@ -85,7 +92,7 @@ def source(pumps, stoppable, handler, types, qcfg, owning=0, beside=None):
     w = L.append
     key = key_of(pumps=pumps, stoppable=stoppable, handler=handler, types=types, qcfg=qcfg)
     w(f'// event_pump probe: {key}{",owning=1" if owning else ""}'
-      + (f',beside={beside}' if beside else ''))
+      + (f',beside={beside}' if beside else '') + (',finish=1' if finish else ''))
     w('#include <ecor/ecor.hpp>')
     w('')
     w('#include <cstdint>')
@@ -136,6 +143,8 @@ def source(pumps, stoppable, handler, types, qcfg, owning=0, beside=None):
     w('{')
     if qcfg == 'closeable':
         w('        static constexpr bool is_closeable = true;')
+    if qcfg == 'parking':
+        w('        static constexpr async_queue_api push_api = async_queue_api::parking;')
     if owning or derived:
         w('        static constexpr bool trivially_copyable_only = false;')
     if derived:
@@ -250,6 +259,12 @@ def source(pumps, stoppable, handler, types, qcfg, owning=0, beside=None):
             w(f'        sink_b( q{q}.try_push( e{q}_{i}{{}} ) );')
         if call_sigs:
             w(f'        {{ auto o = call{q}( ctx, q{q} ).connect( dr{{}} ); o.start(); sink( &o ); }}')
+        if qcfg == 'parking':
+            w(f'        {{ auto o = q{q}.push( e{q}_0{{}} ).connect( done_recv{{}} ); o.start();'
+              ' sink( &o ); }')
+        if finish:
+            w(f'        p{q}.finish();')
+            w(f'        sink_b( p{q}.idle() );')
         if stoppable:
             w(f'        {{ auto o = p{q}.stop().connect( done_recv{{}} ); o.start(); sink( &o ); }}')
     if beside:
@@ -282,6 +297,17 @@ def report(results, headers, w):
                 continue
             w(f'| {handler} | {stoppable} | {cell(p[1])} | {cell(p[2])} | {cell(p[4])} |'
               f' {cell(p[8])} | {slope(p[1], p[8], 7)} |')
+    w('')
+    w('### `finish()` and `idle()`: default queue, four element types each')
+    w('')
+    w('Cells: total, then the delta against the same program without the two calls.')
+    w('')
+    w('| handler | 1 pump | 8 |')
+    w('|---|---:|---:|')
+    for handler in ('imm', 'task'):
+        f = {n: get(handler=handler, pumps=n, finish=1) for n in (1, 8)}
+        base = {n: get(handler=handler, pumps=n) for n in (1, 8)}
+        w(f'| {handler} | {cell(f[1], base[1])} | {cell(f[8], base[8])} |')
     w('')
     w('### element types per queue: one pump, default queue')
     w('')
