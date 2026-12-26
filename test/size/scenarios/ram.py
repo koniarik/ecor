@@ -92,6 +92,15 @@ using q_call             = q_t< call_cfg >;
 
 using src_t = ll_source< unit, set_value_t() >;
 using seq_t = seq_source< uint32_t, unit, set_value_t() >;
+template < typename Request >
+struct next_recv
+{
+        using receiver_concept = receiver_t;
+        inplace_stop_token token;
+        void               set_value( Request ) noexcept;
+        void               set_stopped() noexcept;
+        [[nodiscard]] stop_token_env< inplace_stop_token > get_env() const noexcept;
+};
 
 ''' + IMM_SENDER + '''
 using imm_t = imm< completion_signatures< set_value_t(), set_stopped_t() >, false >;
@@ -123,6 +132,8 @@ struct owning_cfg : task_default_cfg
 using promise_o = task< void, owning_cfg >::promise_type;
 '''
 
+REQUEST_SOURCE = 'request_source< unit, set_value_t(), set_stopped_t() >'
+
 TYPES = [
     ('task_core', 'task_core'),
     ('task_ctx', 'task_ctx'),
@@ -149,6 +160,10 @@ TYPES = [
     ('ll_op', 'connect_type< decltype( std::declval< src_t& >().schedule() ), sig_recv >'),
     ('seq_source', 'seq_t'),
     ('seq_op', 'connect_type< decltype( std::declval< seq_t& >().schedule( 0u ) ), sig_recv >'),
+    ('request_source', REQUEST_SOURCE),
+    ('request_op', f'connect_type< {REQUEST_SOURCE}::sender_type, sig_recv >'),
+    ('request_next_op', f'connect_type< {REQUEST_SOURCE}::next_sender_type,'
+                        f' next_recv< {REQUEST_SOURCE}::request_type > >'),
     ('queue_default', 'q_default'),
     ('queue_closeable', 'q_closeable'),
     ('queue_pop_parking', 'q_pop_parking'),

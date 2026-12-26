@@ -1372,7 +1372,7 @@
    49420
   ],
   "program/coros=300,types=10,holders=30,queues=2,qtypes=6,ll=15,seq=5,lto=1": [
-   404580,
+   404572,
    49420
   ],
   "program/coros=300,types=10,holders=30,queues=2,qtypes=6,ll=15,seq=5,lto=1,cfg=owning": [
@@ -2847,6 +2847,18 @@
    36,
    0
   ],
+  "ram/type=request_next_op": [
+   40,
+   0
+  ],
+  "ram/type=request_op": [
+   20,
+   0
+  ],
+  "ram/type=request_source": [
+   12,
+   0
+  ],
   "ram/type=seq_op": [
    28,
    0
@@ -2877,6 +2889,54 @@
   ],
   "ram/type=task_void": [
    8,
+   0
+  ],
+  "request/kind=by_hand,sources=1,senders=1": [
+   1277,
+   0
+  ],
+  "request/kind=by_hand,sources=1,senders=4": [
+   2241,
+   0
+  ],
+  "request/kind=by_hand,sources=4,senders=1": [
+   3493,
+   0
+  ],
+  "request/kind=by_hand,sources=8,senders=1": [
+   6315,
+   0
+  ],
+  "request/kind=none,sources=1,senders=1": [
+   925,
+   0
+  ],
+  "request/kind=none,sources=1,senders=4": [
+   1753,
+   0
+  ],
+  "request/kind=none,sources=4,senders=1": [
+   2537,
+   0
+  ],
+  "request/kind=none,sources=8,senders=1": [
+   4609,
+   0
+  ],
+  "request/kind=request,sources=1,senders=1": [
+   1543,
+   0
+  ],
+  "request/kind=request,sources=1,senders=4": [
+   2485,
+   0
+  ],
+  "request/kind=request,sources=4,senders=1": [
+   4135,
+   0
+  ],
+  "request/kind=request,sources=8,senders=1": [
+   7435,
    0
   ],
   "source/kind=ll,n=1,stopcheck=0,drain=broadcast,await=0": [

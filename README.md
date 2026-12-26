@@ -698,6 +698,62 @@ ecor::task<void> producer(ecor::task_ctx& ctx, priority_queue& queue) {
 }
 ```
 
+## Requests Between Tasks — `request_source`
+
+`request_source<T, S...>` passes data from one task to another and brings the answer back. The
+sending task awaits `schedule()`, which completes with the answer. The answering task awaits
+`next()`, which gives it a move-only handle of the oldest request, keeps the request for as long as
+it needs, and completes it with `set_value()`, `set_error()` or `set_stopped()`, whichever the
+signatures `S...` declare. `set_stopped_t()` has to be among them:
+
+```cpp
+struct chunk {
+    uint8_t const* data;
+    std::size_t    size;
+};
+
+using chunk_requests =
+    ecor::request_source<chunk, ecor::set_value_t(bool), ecor::set_stopped_t()>;
+
+ecor::task<void> upload(ecor::task_ctx& ctx, chunk_requests& storage)
+{
+    uint8_t buf[64] = {};
+    for (int i = 0; i < 10; ++i) {
+        // `buf` stays untouched until the answer arrives
+        bool ok = co_await storage.schedule(chunk{buf, sizeof(buf)});
+        if (!ok) co_return;
+    }
+}
+
+ecor::task<void> store(ecor::task_ctx& ctx, chunk_requests& requests)
+{
+    std::size_t total = 0;                 // lives across all requests
+    while (true) {
+        auto req = co_await requests.next();
+        co_await ecor::suspend;            // e.g. wait for the flash
+        total += req.data().size;
+        req.set_value(total < 4096);       // `upload` resumes; do not use `req` after this
+    }
+}
+```
+
+Several tasks may send, and several may answer: requests and `next()` calls are served in the order
+they came. A task may hold more than one request and answer them in any order. Nothing is allocated:
+a request lives in the sending task.
+
+A handle destroyed without an answer completes its request with `set_stopped()`, so the sending task
+does not wait forever when the task that holds its request is destroyed. The sending task then ends
+as stopped too, unless it handles that completion. A task that ends early, stopped or with an error,
+keeps the requests it holds until its operation state is destroyed.
+
+`next()` completes with `set_stopped()` when its task is asked to stop, which is how a task that
+answers in an endless loop ends. `schedule()` does not react to a stop request: only an answer
+completes it, so a request that no task takes keeps its sender waiting.
+
+> **Do not destroy a sending task while its request is held.** The handle does not notice, and
+> answering or destroying it afterwards writes to freed memory. Let the sending task end first, or
+> destroy the answering task before it.
+
 ## Stop Tokens - Cancellation
 
 ecor implements `inplace_stop_token` and `inplace_stop_source` from P2300, providing

@@ -2365,8 +2365,8 @@ struct _stop_source_env< false >
 
 /// ------------------------------------------------------------------------------
 
-/// List node of every `ll_source` entry, whatever its payload and signatures, with the list
-/// that `_link()` links it into.
+/// List node that links itself into `list`, which must still exist when `_link()` is called.
+/// Not a template, so that all entry types share one `_link()`.
 struct _ll_link : zll::ll_base< _ll_link >
 {
         explicit _ll_link( zll::ll_list< _ll_link >& list ) noexcept
@@ -2384,7 +2384,6 @@ struct _ll_link : zll::ll_base< _ll_link >
 protected:
         ~_ll_link() = default;
 
-private:
         zll::ll_list< _ll_link >& _list;
 };
 
@@ -2461,9 +2460,9 @@ struct _ll_op : ll_entry< T, S... >
 {
         using operation_state_concept = operation_state_t;
 
-        _ll_op( T data, _ll_entry_list< ll_entry< T, S... > >& list, R receiver ) noexcept(
+        _ll_op( T data, zll::ll_list< _ll_link >& list, R receiver ) noexcept(
             std::is_nothrow_move_constructible_v< R > && std::is_nothrow_move_constructible_v< T > )
-          : ll_entry< T, S... >( _tag< _ll_op >{}, (T&&) data, list.links() )
+          : ll_entry< T, S... >( _tag< _ll_op >{}, (T&&) data, list )
           , _r( std::move( receiver ) )
         {
         }
@@ -2671,7 +2670,7 @@ struct _ll_sender
                 static_assert(
                     _receiver_for_impl< R, completion_signatures >::value,
                     "Receiver does not satisfy the requirements for the sender's completion signatures" );
-                return { (T&&) _val, _ll, std::move( receiver ) };
+                return { (T&&) _val, _ll.links(), std::move( receiver ) };
         }
 
 private:
@@ -3352,6 +3351,318 @@ struct _manual_slot< T >
 
 private:
         std::remove_reference_t< T >* _p;
+};
+
+/// Pairs requests with the operations that take them, in the order they came. The list holds
+/// whichever side waits for the other.
+struct _request_core : zll::ll_list< _ll_link >
+{
+        /// Links `node` when there is nothing to pair it with. Pairing may destroy `node` and this
+        /// object.
+        ECOR_NOINLINE inline void _add( _ll_link& node, bool takes_request );
+
+private:
+        bool _holds_takers = false;
+};
+
+/// Operation that takes one request from a `_request_core`, waiting until there is one or until its
+/// stop token is triggered. Not a template, so that all payloads and receivers share its code.
+struct _request_next_base : _ll_link
+{
+        /// Completes the receiver with `request`, or with `set_stopped()` when it is null.
+        using _complete_fn = void ( * )( _request_next_base&, _ll_link* request );
+
+        using _ll_link::_ll_link;
+
+        _request_next_base( _request_next_base const& )            = delete;
+        _request_next_base& operator=( _request_next_base const& ) = delete;
+
+        ECOR_NOINLINE void _start( inplace_stop_token token )
+        {
+                // A callback registered under a requested stop would complete the receiver inside
+                // `emplace()`, which writes to this object afterwards.
+                if ( token.stop_requested() ) {
+                        _complete( *this, nullptr );
+                        return;
+                }
+                _cb.emplace( token, _on_stop{ this } );
+                _wait();
+        }
+
+        void _wait()
+        {
+                static_cast< _request_core& >( this->_list )._add( *this, true );
+        }
+
+        void _take( _ll_link& request )
+        {
+                _cb.reset();
+                _complete( *this, &request );
+        }
+
+        _complete_fn _complete;
+
+protected:
+        ~_request_next_base() = default;
+
+private:
+        struct _on_stop
+        {
+                _request_next_base* self;
+
+                void operator()() const
+                {
+                        zll::detach( static_cast< _ll_link& >( *self ) );
+                        self->_complete( *self, nullptr );
+                }
+        };
+
+        _manual_slot< inplace_stop_callback< _on_stop > > _cb;
+};
+
+void _request_core::_add( _ll_link& node, bool takes_request )
+{
+        if ( empty() || _holds_takers == takes_request ) {
+                _holds_takers = takes_request;
+                node._link();
+                return;
+        }
+        auto& other   = take_front();
+        auto& taker   = takes_request ? node : other;
+        auto& request = takes_request ? other : node;
+        static_cast< _request_next_base& >( taker )._take( request );
+}
+
+/// A request taken from a `request_source`, to be answered once with one of the `set_*()`
+/// functions. Destroyed without an answer it completes the request with `set_stopped()`, so the
+/// receiver of the request may run inside the destructor.
+///
+/// Does not notice when the operation state of the request is destroyed. Only assignment and
+/// destruction are allowed once it is answered or moved from.
+template < typename Entry >
+struct _request
+{
+        explicit _request( Entry& entry ) noexcept
+          : _entry( &entry )
+        {
+        }
+
+        _request( _request&& other ) noexcept
+          : _entry( std::exchange( other._entry, nullptr ) )
+        {
+        }
+
+        _request& operator=( _request&& other ) noexcept
+        {
+                _request tmp{ std::move( other ) };
+                std::swap( _entry, tmp._entry );
+                return *this;
+        }
+
+        ~_request()
+        {
+                if ( _entry )
+                        _entry->set_stopped();
+        }
+
+        /// What the request carries, stored in its operation state until it is answered.
+        [[nodiscard]] auto& data() const noexcept
+        {
+                ECOR_ASSERT( _entry );
+                return _entry->data;
+        }
+
+        template < typename... Args >
+        void set_value( Args&&... args )
+        {
+                _release().set_value( (Args&&) args... );
+        }
+
+        template < typename E >
+        void set_error( E&& err )
+        {
+                _release().set_error( (E&&) err );
+        }
+
+        void set_stopped()
+        {
+                _release().set_stopped();
+        }
+
+private:
+        /// The completion may destroy this object, so it is emptied first.
+        Entry& _release() noexcept
+        {
+                ECOR_ASSERT( _entry );
+                return *std::exchange( _entry, nullptr );
+        }
+
+        Entry* _entry;
+};
+
+/// Operation state of `request_source::next()`.
+template < typename R, typename Entry >
+struct _request_next_op final : _request_next_base
+{
+        using operation_state_concept = operation_state_t;
+
+        _request_next_op( _request_core& core, R r ) noexcept(
+            std::is_nothrow_move_constructible_v< R > )
+          : _request_next_base( core )
+          , _r( std::move( r ) )
+        {
+        }
+
+        void start()
+        {
+                _complete = &_complete_receiver;
+                if constexpr ( unstoppable_token< _stop_token_of_t< env_type< R > > > )
+                        _wait();
+                else
+                        _start( get_stop_token( get_env( _r ) ) );
+        }
+
+private:
+        static void _complete_receiver( _request_next_base& base, _ll_link* request )
+        {
+                auto& self = static_cast< _request_next_op& >( base );
+                if ( request )
+                        self._r.set_value( _request< Entry >( static_cast< Entry& >( *request ) ) );
+                else
+                        self._r.set_stopped();
+        }
+
+        ECOR_NO_UNIQUE_ADDRESS R _r;
+};
+
+/// Sender returned by `request_source::next()`.
+template < typename Entry >
+struct _request_next_sender
+{
+        using sender_concept = sender_t;
+        using completion_signatures =
+            ecor::completion_signatures< set_value_t( _request< Entry > ), set_stopped_t() >;
+
+        _request_core* _core;
+
+        template < receiver R >
+        _request_next_op< R, Entry > connect( R receiver ) const
+            noexcept( std::is_nothrow_move_constructible_v< R > )
+        {
+                static_assert(
+                    _receiver_for_impl< R, completion_signatures >::value,
+                    "Receiver does not satisfy the requirements for next()'s completion signatures" );
+                return { *_core, std::move( receiver ) };
+        }
+};
+
+/// Operation state of `request_source::schedule()`.
+template < typename R, typename T, signature... S >
+struct _request_op final : _ll_op< R, T, S... >
+{
+        using _ll_op< R, T, S... >::_ll_op;
+
+        /// The request may be taken and answered before this returns, and this object be gone.
+        void start()
+        {
+                static_cast< _request_core& >( this->_list )._add( *this, false );
+        }
+};
+
+/// Sender returned by `request_source::schedule()`.
+template < typename T, signature... S >
+struct _request_sender
+{
+        using sender_concept        = sender_t;
+        using completion_signatures = typename ll_entry< T, S... >::completion_signatures;
+
+        _request_sender( T&& val, _request_core& core ) noexcept(
+            std::is_nothrow_move_constructible_v< T > )
+          : _val( (T&&) val )
+          , _core( core )
+        {
+        }
+
+        template < receiver R >
+        _request_op< R, T, S... > connect( R receiver ) noexcept(
+            std::is_nothrow_move_constructible_v< R > && std::is_nothrow_move_constructible_v< T > )
+        {
+                static_assert(
+                    _receiver_for_impl< R, completion_signatures >::value,
+                    "Receiver does not satisfy the requirements for the sender's completion signatures" );
+                return { (T&&) _val, _core, std::move( receiver ) };
+        }
+
+private:
+        ECOR_NO_UNIQUE_ADDRESS T _val;
+        _request_core&           _core;
+};
+
+/// Passes requests from one task to another, which answers each when it is done with it.
+///
+/// `T`    — what a request carries, read by the answering side as `data()`. For a reference type
+///          `U&` it is the object passed to `schedule()`, which must outlive the operation state.
+/// `S...` — the answers, as completion signatures. Without them `T` declares its own, as for
+///          `ll_source`. `set_stopped_t()` is required, `get_stopped_t()` is not supported.
+///
+/// `schedule()` completes with the answer to its request, `next()` with a `request_type`, a
+/// move-only handle of the oldest request not taken yet. Whoever took a request completes it with
+/// `set_value()`, `set_error()` or `set_stopped()`, at any later time and in any order among the
+/// requests it holds; a handle destroyed before that completes it with `set_stopped()`. Several
+/// senders and several receivers may share one source; both are served in the order they came.
+///
+/// `next()` completes with `set_stopped()` when its receiver's stop token is triggered, and then
+/// takes no request. `schedule()` waits for its answer whatever its stop token says, and for as
+/// long as no `next()` takes the request.
+///
+/// Precondition: the operation state of a request that was taken is not destroyed before the
+/// request is completed.
+///
+/// Usage:
+///   bool ok = co_await src.schedule( chunk );                               // one task
+///   auto req = co_await src.next();  req.set_value( check( req.data() ) );  // the other
+template < typename T, signature... S >
+struct request_source
+{
+        using _entry_type      = ll_entry< T, S... >;
+        using request_type     = _request< _entry_type >;
+        using sender_type      = _request_sender< T, S... >;
+        using next_sender_type = _request_next_sender< _entry_type >;
+
+        static_assert(
+            !_entry_type::has_get_stopped,
+            "request_source does not support get_stopped_t()" );
+        static_assert(
+            _sigs_contains_set_stopped< typename _entry_type::completion_signatures >,
+            "request_source needs set_stopped_t() among the answers: a request dropped without an "
+            "answer completes with it" );
+
+        /// By reference where that keeps the call sites smaller, as in `ll_source::schedule()`; the
+        /// sender holds its own `T` either way.
+        using _payload_arg = std::conditional_t< ll_source< T, S... >::_payload_by_value, T, T&& >;
+
+        /// Send a request carrying `val`; the sender completes with the answer.
+        sender_type
+        schedule( _payload_arg val = T{} ) noexcept( std::is_nothrow_move_constructible_v< T > )
+        {
+                return { (T&&) val, _core };
+        }
+
+        sender_type schedule( T const& val ) noexcept( noexcept( sender_type{ T( val ), _core } ) )
+                requires(
+                    !ll_source< T, S... >::_payload_by_value && std::is_copy_constructible_v< T > )
+        {
+                return { T( val ), _core };
+        }
+
+        /// Take the oldest request, waiting for one if there is none.
+        next_sender_type next() noexcept
+        {
+                return { &_core };
+        }
+
+private:
+        _request_core _core;
 };
 
 /// Base class for any item that can be placed in the `task_core` ready queue and resumed.

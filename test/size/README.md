@@ -30,6 +30,7 @@ Each module in `scenarios/` is a family with its dimensions in its docstring:
 | `or` | chains `a \|\| b \|\| ...` of 1 to 8 operands, of one sender type and of four, awaited or connected |
 | `algo` | one or three `then`s, `when_all` of 2 to 8 operands, the three `let` adaptors, `stopped_as_optional` and `just_stopped`, awaited in a task |
 | `source` | `ll_source` and `seq_source` count, stop polling, draining, awaiting |
+| `request` | `request_source`s per program and senders per source, against two `ll_source`s used by hand and against the same tasks without communication |
 | `holder` | holders per program, factory type, distinct coroutine bodies, stopping |
 | `arena` | arenas, distinct memory resource types, object types |
 | `ram` | `sizeof` of every abstraction and operation state, tolerance zero |

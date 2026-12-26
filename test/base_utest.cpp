@@ -16588,4 +16588,919 @@ TEST_CASE(
         CHECK( cnt.destructs == 2 );
 }
 
+
+// ─── request_source ───────────────────────────────────────────────────────────
+
+namespace
+{
+        using rq_log = std::vector< std::string >;
+        using rq_source =
+            request_source< int, set_value_t( int ), set_error_t( task_error ), set_stopped_t() >;
+        using rq_request = rq_source::request_type;
+
+        /// Receives the answer to a request.
+        struct rq_answer_recv
+        {
+                using receiver_concept = receiver_t;
+
+                rq_log* log;
+                char    name;
+
+                void set_value( int v )
+                {
+                        log->push_back( name + std::string( " value " ) + std::to_string( v ) );
+                }
+
+                void set_error( task_error )
+                {
+                        log->push_back( name + std::string( " error" ) );
+                }
+
+                void set_stopped()
+                {
+                        log->push_back( name + std::string( " stopped" ) );
+                }
+        };
+
+        /// Receives a request and keeps it in `taken`.
+        struct rq_next_recv
+        {
+                using receiver_concept = receiver_t;
+
+                rq_log*                    log;
+                std::vector< rq_request >* taken;
+                char                       name;
+                inplace_stop_token         token{};
+
+                void set_value( rq_request r )
+                {
+                        log->push_back(
+                            name + std::string( " got " ) + std::to_string( r.data() ) );
+                        taken->push_back( std::move( r ) );
+                }
+
+                void set_stopped()
+                {
+                        log->push_back( name + std::string( " stopped" ) );
+                }
+
+                [[nodiscard]] stop_token_env< inplace_stop_token > get_env() const noexcept
+                {
+                        return { token };
+                }
+        };
+
+        /// Receives the answer to the request in `held` and destroys that handle.
+        struct rq_handle_destroying_recv
+        {
+                using receiver_concept = receiver_t;
+
+                rq_log*                      log;
+                std::optional< rq_request >* held;
+
+                void set_value( int )
+                {
+                        log->push_back( "value" );
+                        held->reset();
+                }
+
+                void set_error( task_error )
+                {
+                        log->push_back( "error" );
+                        held->reset();
+                }
+
+                void set_stopped()
+                {
+                        log->push_back( "stopped" );
+                        held->reset();
+                }
+        };
+
+        /// Logs how the answering task ends, and leaves its operation alone.
+        struct rq_end_recv
+        {
+                using receiver_concept = receiver_t;
+
+                rq_log*            log;
+                inplace_stop_token token;
+
+                void set_value()
+                {
+                        log->push_back( "server value" );
+                }
+
+                void set_error( task_error )
+                {
+                        log->push_back( "server error" );
+                }
+
+                void set_stopped()
+                {
+                        log->push_back( "server stopped" );
+                }
+
+                [[nodiscard]] stop_token_env< inplace_stop_token > get_env() const noexcept
+                {
+                        return { token };
+                }
+        };
+
+        /// Answers a request as soon as it gets it, with the completion `Tag`. Has no stop token.
+        template < typename Tag >
+        struct rq_echo_recv
+        {
+                using receiver_concept = receiver_t;
+
+                void set_value( auto r )
+                {
+                        if constexpr ( std::same_as< Tag, set_value_t > )
+                                r.set_value( r.data() );
+                        else if constexpr ( std::same_as< Tag, set_error_t > )
+                                r.set_error( task_error::task_unfinished );
+                        else
+                                r.set_stopped();
+                }
+
+                void set_stopped()
+                {
+                        FAIL( "next() stopped without a stop token" );
+                }
+        };
+
+        struct rq_descriptor
+        {
+                using completion_signatures =
+                    ecor::completion_signatures< set_value_t( int ), set_stopped_t() >;
+
+                int data;
+        };
+
+        /// Answers with what the payload points to, and changes it.
+        struct rq_deref_recv
+        {
+                using receiver_concept = receiver_t;
+
+                void set_value( auto r )
+                {
+                        int const v = *r.data();
+                        *r.data()   = 0;
+                        r.set_value( v );
+                }
+
+                void set_stopped()
+                {
+                }
+        };
+
+        /// Answers a request carrying a reference, and changes the object it refers to.
+        struct rq_reference_recv
+        {
+                using receiver_concept = receiver_t;
+
+                void set_value( auto r )
+                {
+                        int const v = std::exchange( r.data(), 0 );
+                        r.set_value( v );
+                }
+
+                void set_stopped()
+                {
+                }
+        };
+
+        struct rq_descriptor_recv
+        {
+                using receiver_concept = receiver_t;
+
+                void set_value( auto r )
+                {
+                        r.set_value( r.data().data );
+                }
+
+                void set_stopped()
+                {
+                }
+        };
+}  // namespace
+
+static_assert( !std::is_copy_constructible_v< rq_request > );
+static_assert( std::is_nothrow_move_constructible_v< rq_request > );
+static_assert( std::is_nothrow_move_assignable_v< rq_request > );
+static_assert( sizeof( rq_request ) == sizeof( void* ) );
+
+// The layout behind the published flash and RAM figures: measure them again when it changes.
+static_assert( sizeof( rq_source ) == 3 * sizeof( void* ) );
+static_assert(
+    sizeof( connect_type< rq_source::next_sender_type, _dummy_receiver > ) == 9 * sizeof( void* ) );
+static_assert(
+    sizeof( connect_type< rq_source::sender_type, _dummy_receiver > ) ==
+    sizeof( connect_type<
+            ll_source< int, set_value_t( int ), set_error_t( task_error ), set_stopped_t() >::
+                sender_type,
+            _dummy_receiver > ) );
+
+/// Sends 1 to `n` and logs the answers.
+template < typename CFG >
+static task< void, CFG > rq_client( task_ctx&, rq_source& src, rq_log& log, int n )
+{
+        for ( int i = 1; i <= n; ++i ) {
+                int const v = co_await src.schedule( i );
+                log.push_back( "answer " + std::to_string( v ) );
+        }
+}
+
+/// Answers every request, one scheduler round later, with ten times its payload.
+template < typename CFG >
+static task< void, CFG > rq_server( task_ctx&, rq_source& src, rq_log& log )
+{
+        for ( ;; ) {
+                auto req = co_await src.next();
+                log.push_back( "request " + std::to_string( req.data() ) );
+                co_await suspend;
+                req.set_value( req.data() * 10 );
+        }
+}
+
+/// Takes requests in pairs and answers both when the second arrives.
+template < typename CFG >
+static task< void, CFG > rq_pair_server( task_ctx&, rq_source& src, rq_log& log )
+{
+        for ( ;; ) {
+                auto first = co_await src.next();
+                log.push_back( "request " + std::to_string( first.data() ) );
+                auto second = co_await src.next();
+                first.set_value( 1 );
+                second.set_value( 2 );
+        }
+}
+
+using rq_timeout = ll_source< unit, set_value_t( unit ), set_stopped_t(), get_stopped_t() >;
+
+/// Takes one request, or gives up when `timeout` fires.
+static task< void >
+rq_server_with_timeout( task_ctx&, rq_source& src, rq_timeout& timeout, rq_log& log )
+{
+        auto res = co_await ( when_any( src.next(), timeout.schedule() ) | as_variant );
+        if ( auto* req = std::get_if< rq_request >( &res ) ) {
+                log.push_back( "request" );
+                req->set_value( req->data() );
+        } else {
+                log.push_back( "timeout" );
+        }
+}
+
+TEST_CASE( "request_source - requests and next() are matched in the order they came" )
+{
+        rq_source src;
+        rq_log    log;
+
+        auto a = src.schedule( 1 ).connect( rq_answer_recv{ &log, 'a' } );
+        auto b = src.schedule( 2 ).connect( rq_answer_recv{ &log, 'b' } );
+        auto c = src.schedule( 3 ).connect( rq_answer_recv{ &log, 'c' } );
+
+        std::vector< rq_request > taken;
+
+        auto x = src.next().connect( rq_next_recv{ &log, &taken, 'x' } );
+        auto y = src.next().connect( rq_next_recv{ &log, &taken, 'y' } );
+        auto z = src.next().connect( rq_next_recv{ &log, &taken, 'z' } );
+
+        x.start();
+        y.start();
+        CHECK( log.empty() );
+        a.start();
+        CHECK( log == rq_log{ "x got 1" } );
+        b.start();
+        c.start();
+        CHECK( log == rq_log{ "x got 1", "y got 2" } );
+        z.start();
+        CHECK( log == rq_log{ "x got 1", "y got 2", "z got 3" } );
+}
+
+TEST_CASE( "request_source - held requests are answered in any order, with any completion" )
+{
+        rq_source src;
+        rq_log    log;
+
+        auto a = src.schedule( 1 ).connect( rq_answer_recv{ &log, 'a' } );
+        auto b = src.schedule( 2 ).connect( rq_answer_recv{ &log, 'b' } );
+        auto c = src.schedule( 3 ).connect( rq_answer_recv{ &log, 'c' } );
+
+        std::vector< rq_request > taken;
+
+        auto x = src.next().connect( rq_next_recv{ &log, &taken, 'x' } );
+        auto y = src.next().connect( rq_next_recv{ &log, &taken, 'y' } );
+        auto z = src.next().connect( rq_next_recv{ &log, &taken, 'z' } );
+        a.start();
+        b.start();
+        c.start();
+        x.start();
+        y.start();
+        z.start();
+        REQUIRE( taken.size() == 3 );
+        log.clear();
+
+        taken[2].set_value( 30 );
+        CHECK( log == rq_log{ "c value 30" } );
+        taken[0].set_error( task_error::task_unfinished );
+        CHECK( log == rq_log{ "c value 30", "a error" } );
+        taken[1].set_stopped();
+        CHECK( log == rq_log{ "c value 30", "a error", "b stopped" } );
+}
+
+TEST_CASE( "request_source - a stopped next() takes no request" )
+{
+        rq_source           src;
+        rq_log              log;
+        inplace_stop_source stop;
+
+        auto a = src.schedule( 1 ).connect( rq_answer_recv{ &log, 'a' } );
+
+        std::vector< rq_request > taken;
+
+        SUBCASE( "while it waits" )
+        {
+                auto x = src.next().connect( rq_next_recv{ &log, &taken, 'x', stop.get_token() } );
+                auto y = src.next().connect( rq_next_recv{ &log, &taken, 'y' } );
+                x.start();
+                y.start();
+                stop.request_stop();
+                CHECK( log == rq_log{ "x stopped" } );
+                a.start();
+                CHECK( log == rq_log{ "x stopped", "y got 1" } );
+        }
+        SUBCASE( "before it starts, with a request waiting" )
+        {
+                auto x = src.next().connect( rq_next_recv{ &log, &taken, 'x', stop.get_token() } );
+                auto y = src.next().connect( rq_next_recv{ &log, &taken, 'y' } );
+                stop.request_stop();
+                a.start();
+                x.start();
+                CHECK( log == rq_log{ "x stopped" } );
+                y.start();
+                CHECK( log == rq_log{ "x stopped", "y got 1" } );
+        }
+}
+
+TEST_CASE( "request_source - a stop after next() took a request does nothing" )
+{
+        rq_source           src;
+        rq_log              log;
+        inplace_stop_source stop;
+
+        auto a = src.schedule( 1 ).connect( rq_answer_recv{ &log, 'a' } );
+
+        std::vector< rq_request > taken;
+
+        auto x = src.next().connect( rq_next_recv{ &log, &taken, 'x', stop.get_token() } );
+        SUBCASE( "request first" )
+        {
+                a.start();
+                x.start();
+        }
+        SUBCASE( "next() first" )
+        {
+                x.start();
+                a.start();
+        }
+        stop.request_stop();
+        CHECK( log == rq_log{ "x got 1" } );
+        taken.front().set_value( 2 );
+        CHECK( log == rq_log{ "x got 1", "a value 2" } );
+}
+
+TEST_CASE( "request_source - a receiver may destroy its next() operation when it completes" )
+{
+        rq_source           src;
+        rq_log              log;
+        rq_log              answers;
+        inplace_stop_source stop;
+        op_slot             slot;
+
+        auto a    = src.schedule( 1 ).connect( rq_answer_recv{ &answers, 'a' } );
+        auto next = [&] {
+                return src.next().connect( self_destroying_recv{ &log, &slot, stop.get_token() } );
+        };
+
+        SUBCASE( "with a request that comes later" )
+        {
+                slot.emplace_from( next ).start();
+                a.start();
+                CHECK( log == rq_log{ "value" } );
+                CHECK( answers == rq_log{ "a stopped" } );
+        }
+        SUBCASE( "with a request that waits" )
+        {
+                a.start();
+                slot.emplace_from( next ).start();
+                CHECK( log == rq_log{ "value" } );
+                CHECK( answers == rq_log{ "a stopped" } );
+        }
+        SUBCASE( "stopped while it waits" )
+        {
+                slot.emplace_from( next ).start();
+                stop.request_stop();
+                CHECK( log == rq_log{ "stopped" } );
+                CHECK( answers.empty() );
+        }
+        SUBCASE( "stopped before it starts" )
+        {
+                stop.request_stop();
+                slot.emplace_from( next ).start();
+                CHECK( log == rq_log{ "stopped" } );
+                CHECK( answers.empty() );
+        }
+        CHECK( slot.untouched() );
+}
+
+TEST_CASE_TEMPLATE(
+    "request_source - a receiver may destroy its request when it is answered",
+    Tag,
+    set_value_t,
+    set_error_t,
+    set_stopped_t )
+{
+        rq_source src;
+        rq_log    log;
+        op_slot   slot;
+
+        auto  x = src.next().connect( rq_echo_recv< Tag >{} );
+        auto& a = slot.emplace_from( [&] {
+                return src.schedule( 1 ).connect( self_destroying_recv{ &log, &slot } );
+        } );
+        SUBCASE( "inside its own start()" )
+        {
+                x.start();
+                a.start();
+        }
+        SUBCASE( "inside the start() of next()" )
+        {
+                a.start();
+                x.start();
+        }
+        CHECK( log.size() == 1 );
+        if constexpr ( std::same_as< Tag, set_value_t > )
+                CHECK( log.front() == "value" );
+        else if constexpr ( std::same_as< Tag, set_error_t > )
+                CHECK( log.front() == "error" );
+        else
+                CHECK( log.front() == "stopped" );
+        CHECK( slot.untouched() );
+}
+
+TEST_CASE( "request_source - an operation destroyed while it waits leaves the source" )
+{
+        rq_source src;
+        rq_log    log;
+
+        auto a = src.schedule( 1 ).connect( rq_answer_recv{ &log, 'a' } );
+
+        std::vector< rq_request > taken;
+        {
+                auto x = src.next().connect( rq_next_recv{ &log, &taken, 'x' } );
+                x.start();
+        }
+        a.start();
+        CHECK( log.empty() );
+        auto y = src.next().connect( rq_next_recv{ &log, &taken, 'y' } );
+        y.start();
+        CHECK( log == rq_log{ "y got 1" } );
+
+        {
+                auto b = src.schedule( 2 ).connect( rq_answer_recv{ &log, 'b' } );
+                b.start();
+        }
+        auto z = src.next().connect( rq_next_recv{ &log, &taken, 'z' } );
+        z.start();
+        CHECK( log == rq_log{ "y got 1" } );
+}
+
+TEST_CASE_TEMPLATE( "request_source - between two tasks", CFG, task_default_cfg, _owning_cfg )
+{
+        poison_mem mem;
+        {
+                task_ctx            ctx{ mem };
+                rq_source           src;
+                rq_log              log;
+                rq_log              ended;
+                inplace_stop_source stop;
+                op_slot             server_slot;
+                op_slot             client_slot;
+
+                server_slot
+                    .emplace_from( [&] {
+                            return rq_server< CFG >( ctx, src, log )
+                                .connect(
+                                    self_destroying_recv{
+                                        &ended, &server_slot, stop.get_token() } );
+                    } )
+                    .start();
+                client_slot
+                    .emplace_from( [&] {
+                            return rq_client< CFG >( ctx, src, log, 2 )
+                                .connect( self_destroying_recv{ &ended, &client_slot } );
+                    } )
+                    .start();
+
+                CHECK( ctx.core.run_once() );  // server: next()
+                CHECK( ctx.core.run_once() );  // client: sends 1
+                CHECK( log.empty() );
+                CHECK( ctx.core.run_once() );  // server: takes 1
+                CHECK( log == rq_log{ "request 1" } );
+                CHECK( ctx.core.run_once() );  // server: answers 1
+                CHECK( log == rq_log{ "request 1" } );
+                CHECK( ctx.core.run_once() );  // client: gets the answer, sends 2
+                CHECK( log == rq_log{ "request 1", "answer 10" } );
+                CHECK( ctx.core.run_once() );  // server: takes 2
+                CHECK( log == rq_log{ "request 1", "answer 10", "request 2" } );
+                CHECK( ctx.core.run_once() );  // server: answers 2
+                CHECK( ended.empty() );
+                CHECK( ctx.core.run_once() );  // client: gets the answer, ends
+                CHECK( log == rq_log{ "request 1", "answer 10", "request 2", "answer 20" } );
+                CHECK( ended == rq_log{ "value" } );
+                CHECK( !ctx.core.run_once() );
+
+                stop.request_stop();
+                CHECK( ended == rq_log{ "value", "stopped" } );
+                CHECK( !ctx.core.run_once() );
+                CHECK( server_slot.untouched() );
+                CHECK( client_slot.untouched() );
+        }
+        CHECK( mem.all_freed() );
+        CHECK( mem.freed_untouched() );
+}
+
+TEST_CASE( "request_source - task_holder::stop() ends a task that waits in next()" )
+{
+        nd_mem      mem;
+        task_ctx    ctx{ mem };
+        rq_source   src;
+        rq_log      log;
+        bool        done = false;
+        task_holder h{ ctx, [&]( task_ctx& c ) {
+                              return rq_server< task_default_cfg >( c, src, log );
+                      } };
+        h.start();
+        while ( ctx.core.run_once() ) {
+        }
+
+        auto op = h.stop().connect( th_done_recv{ &done } );
+        op.start();
+        CHECK( !done );
+        CHECK( ctx.core.run_once() );
+        CHECK( done );
+        CHECK( !ctx.core.run_once() );
+}
+
+TEST_CASE( "request_source - a request dropped without an answer completes as stopped" )
+{
+        rq_source src;
+        rq_log    log;
+
+        auto a = src.schedule( 1 ).connect( rq_answer_recv{ &log, 'a' } );
+        auto b = src.schedule( 2 ).connect( rq_answer_recv{ &log, 'b' } );
+
+        std::vector< rq_request > taken;
+
+        auto x = src.next().connect( rq_next_recv{ &log, &taken, 'x' } );
+        auto y = src.next().connect( rq_next_recv{ &log, &taken, 'y' } );
+        a.start();
+        b.start();
+        x.start();
+        y.start();
+        log.clear();
+
+        SUBCASE( "destroyed" )
+        {
+                taken.clear();
+                CHECK( log.size() == 2 );
+                CHECK( std::ranges::count( log, "a stopped" ) == 1 );
+                CHECK( std::ranges::count( log, "b stopped" ) == 1 );
+        }
+        SUBCASE( "destroyed after a move" )
+        {
+                {
+                        rq_request req = std::move( taken[0] );
+                        CHECK( req.data() == 1 );
+                        CHECK( log.empty() );
+                }
+                CHECK( log == rq_log{ "a stopped" } );
+                taken.clear();
+                CHECK( log == rq_log{ "a stopped", "b stopped" } );
+        }
+        SUBCASE( "replaced by another" )
+        {
+                taken[0] = std::move( taken[1] );
+                CHECK( log == rq_log{ "a stopped" } );
+                CHECK( taken[0].data() == 2 );
+                taken[0].set_value( 20 );
+                taken.clear();
+                CHECK( log == rq_log{ "a stopped", "b value 20" } );
+        }
+        SUBCASE( "assigned to itself" )
+        {
+                auto& same = taken[0];
+                taken[0]   = std::move( same );
+                CHECK( log.empty() );
+                CHECK( taken[0].data() == 1 );
+        }
+        SUBCASE( "answered before" )
+        {
+                taken[0].set_value( 10 );
+                taken[1].set_error( task_error::task_unfinished );
+                taken.clear();
+                CHECK( log == rq_log{ "a value 10", "b error" } );
+        }
+}
+
+TEST_CASE( "request_source - an answer may destroy the handle it is given through" )
+{
+        rq_source                   src;
+        rq_log                      log;
+        rq_log                      got;
+        std::optional< rq_request > held;
+
+        auto a = src.schedule( 1 ).connect( rq_handle_destroying_recv{ &log, &held } );
+
+        std::vector< rq_request > taken;
+
+        auto x = src.next().connect( rq_next_recv{ &got, &taken, 'x' } );
+        a.start();
+        x.start();
+        held.emplace( std::move( taken.front() ) );
+
+        SUBCASE( "with set_value()" )
+        {
+                held->set_value( 1 );
+                CHECK( log == rq_log{ "value" } );
+        }
+        SUBCASE( "with set_error()" )
+        {
+                held->set_error( task_error::task_unfinished );
+                CHECK( log == rq_log{ "error" } );
+        }
+        SUBCASE( "with set_stopped()" )
+        {
+                held->set_stopped();
+                CHECK( log == rq_log{ "stopped" } );
+        }
+        CHECK( !held );
+}
+
+TEST_CASE( "request_source - a receiver may destroy a request that is dropped" )
+{
+        rq_source src;
+        rq_log    log;
+        op_slot   slot;
+
+        auto& a = slot.emplace_from( [&] {
+                return src.schedule( 1 ).connect( self_destroying_recv{ &log, &slot } );
+        } );
+
+        std::vector< rq_request > taken;
+        rq_log                    got;
+
+        auto x = src.next().connect( rq_next_recv{ &got, &taken, 'x' } );
+        a.start();
+        x.start();
+        CHECK( log.empty() );
+        taken.clear();
+        CHECK( log == rq_log{ "stopped" } );
+        CHECK( slot.untouched() );
+}
+
+TEST_CASE_TEMPLATE(
+    "request_source - a task destroyed while it holds a request releases the sender",
+    CFG,
+    task_default_cfg,
+    _owning_cfg )
+{
+        poison_mem mem;
+        {
+                task_ctx            ctx{ mem };
+                rq_source           src;
+                rq_log              log;
+                rq_log              ended;
+                inplace_stop_source stop;
+                op_slot             server_slot;
+                op_slot             client_slot;
+
+                client_slot
+                    .emplace_from( [&] {
+                            return rq_client< CFG >( ctx, src, log, 2 )
+                                .connect( self_destroying_recv{ &ended, &client_slot } );
+                    } )
+                    .start();
+                server_slot
+                    .emplace_from( [&] {
+                            return rq_pair_server< CFG >( ctx, src, log )
+                                .connect( rq_end_recv{ &ended, stop.get_token() } );
+                    } )
+                    .start();
+                CHECK( ctx.core.run_once() );  // client: sends 1
+                CHECK( ctx.core.run_once() );  // server: next() gets 1
+
+                SUBCASE( "destroyed before it resumes with the request" )
+                {
+                        CHECK( log.empty() );
+                }
+                SUBCASE( "destroyed while it works on the request" )
+                {
+                        CHECK( ctx.core.run_once() );  // server: takes 1
+                        CHECK( log == rq_log{ "request 1" } );
+                }
+                SUBCASE( "stopped while it works on the request" )
+                {
+                        CHECK( ctx.core.run_once() );  // server: takes 1
+                        stop.request_stop();           // server: its second next() stops
+                        CHECK( ended == rq_log{ "server stopped" } );
+                        ended.clear();
+                }
+                server_slot.destroy();
+                CHECK( std::ranges::count( ended, "stopped" ) == 1 );
+                CHECK( client_slot.untouched() );
+                CHECK( !ctx.core.run_once() );
+        }
+        CHECK( mem.all_freed() );
+        CHECK( mem.freed_untouched() );
+}
+
+TEST_CASE( "request_source - task_holder::stop() releases the sender of a held request" )
+{
+        nd_mem      mem;
+        task_ctx    ctx{ mem };
+        rq_source   src;
+        rq_log      log;
+        bool        done = false;
+        auto        a    = src.schedule( 1 ).connect( rq_answer_recv{ &log, 'a' } );
+        task_holder h{ ctx, [&]( task_ctx& c ) {
+                              return rq_pair_server< task_default_cfg >( c, src, log );
+                      } };
+        a.start();
+        h.start();
+        while ( log.empty() )
+                REQUIRE( ctx.core.run_once() );
+        CHECK( log == rq_log{ "request 1" } );
+
+        auto op = h.stop().connect( th_done_recv{ &done } );
+        op.start();
+        while ( ctx.core.run_once() ) {
+        }
+        CHECK( done );
+        CHECK( log == rq_log{ "request 1", "a stopped" } );
+}
+
+TEST_CASE( "request_source - when_any drops a request that its receiver ignores" )
+{
+        rq_source  src;
+        rq_timeout timeout;
+        rq_log     log;
+        rq_log     raced;
+        op_slot    slot;
+
+        auto a = src.schedule( 1 ).connect( rq_answer_recv{ &log, 'a' } );
+        slot.emplace_from( [&] {
+                    return when_any( src.next(), timeout.schedule() )
+                        .connect( self_destroying_recv{ &raced, &slot } );
+            } )
+            .start();
+        a.start();
+        CHECK( raced.empty() );
+        CHECK( log.empty() );
+        CHECK( timeout.drain_stopped() == 1 );
+        CHECK( raced == rq_log{ "value" } );
+        CHECK( log == rq_log{ "a stopped" } );
+        CHECK( slot.untouched() );
+}
+
+TEST_CASE( "request_source - next() raced against a timeout" )
+{
+        nd_mem     mem;
+        task_ctx   ctx{ mem };
+        rq_source  src;
+        rq_timeout timeout;
+        rq_log     log;
+
+        auto run = [&] {
+                while ( ctx.core.run_once() ) {
+                }
+        };
+
+        auto first = rq_server_with_timeout( ctx, src, timeout, log ).connect( _dummy_receiver{} );
+        first.start();
+        run();
+        CHECK( log.empty() );
+        broadcast( timeout, []( auto& e ) {
+                e.set_value( unit{} );
+        } );
+        run();
+        CHECK( log == rq_log{ "timeout" } );
+
+        // The request finds no `next()` left over from the race.
+        auto a = src.schedule( 1 ).connect( rq_answer_recv{ &log, 'a' } );
+        a.start();
+        run();
+        CHECK( log == rq_log{ "timeout" } );
+
+        auto second = rq_server_with_timeout( ctx, src, timeout, log ).connect( _dummy_receiver{} );
+        second.start();
+        run();
+        CHECK( log == rq_log{ "timeout" } );
+        CHECK( timeout.drain_stopped() == 1 );
+        run();
+        CHECK( log == rq_log{ "timeout", "request", "a value 1" } );
+}
+
+TEST_CASE( "request_source - a stop request does not end schedule()" )
+{
+        rq_source           src;
+        rq_log              log;
+        inplace_stop_source stop;
+        op_slot             slot;
+
+        auto  x = src.next().connect( rq_echo_recv< set_value_t >{} );
+        auto& a = slot.emplace_from( [&] {
+                return src.schedule( 1 ).connect(
+                    self_destroying_recv{ &log, &slot, stop.get_token() } );
+        } );
+        SUBCASE( "requested before it starts" )
+        {
+                stop.request_stop();
+                a.start();
+        }
+        SUBCASE( "requested while it waits" )
+        {
+                a.start();
+                stop.request_stop();
+        }
+        CHECK( log.empty() );
+        x.start();
+        CHECK( log == rq_log{ "value" } );
+}
+
+TEST_CASE( "request_source - schedule() without a payload sends a default one" )
+{
+        rq_source src;
+        rq_log    log;
+
+        auto x = src.next().connect( rq_echo_recv< set_value_t >{} );
+        auto a = src.schedule().connect( rq_answer_recv{ &log, 'a' } );
+        a.start();
+        x.start();
+        CHECK( log == rq_log{ "a value 0" } );
+}
+
+TEST_CASE( "request_source - a move-only payload" )
+{
+        request_source< std::unique_ptr< int >, set_value_t( int ), set_stopped_t() > src;
+        std::vector< int >                                                            log;
+
+        auto x = src.next().connect( rq_deref_recv{} );
+        auto a = src.schedule( std::make_unique< int >( 4 ) ).connect( int_log_receiver{ &log } );
+        x.start();
+        a.start();
+        CHECK( log == std::vector< int >{ 4 } );
+}
+
+TEST_CASE( "request_source - schedule copies a payload passed as an lvalue" )
+{
+        request_source< std::shared_ptr< int >, set_value_t( int ), set_stopped_t() > src;
+        std::vector< int >                                                            log;
+        auto const val = std::make_shared< int >( 4 );
+
+        auto x = src.next().connect( rq_deref_recv{} );
+        auto a = src.schedule( val ).connect( int_log_receiver{ &log } );
+        CHECK( val.use_count() == 2 );
+        x.start();
+        a.start();
+        CHECK( log == std::vector< int >{ 4 } );
+}
+
+TEST_CASE( "request_source - a reference payload refers to the caller's object" )
+{
+        request_source< int&, set_value_t( int ), set_stopped_t() > src;
+        std::vector< int >                                          log;
+        int                                                         val = 4;
+
+        auto x = src.next().connect( rq_reference_recv{} );
+        auto a = src.schedule( val ).connect( int_log_receiver{ &log } );
+        val    = 5;
+        x.start();
+        a.start();
+        CHECK( log == std::vector< int >{ 5 } );
+        CHECK( val == 0 );
+}
+
+TEST_CASE( "request_source - a payload that declares the answers itself" )
+{
+        request_source< rq_descriptor > src;
+        std::vector< int >              log;
+
+        auto x = src.next().connect( rq_descriptor_recv{} );
+        auto a = src.schedule( rq_descriptor{ 4 } ).connect( int_log_receiver{ &log } );
+        a.start();
+        x.start();
+        CHECK( log == std::vector< int >{ 4 } );
+}
+
 }  // namespace ecor

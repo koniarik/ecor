@@ -346,6 +346,29 @@ vtable row thunk, +276 over 117 rows of the default 1000-coroutine program, the 
 grew (+356). With a single entry type the out-of-line call is pure cost, +26
 (`doc/plans/llshare.md`).
 
+### Share a stop callback across receiver types, and match two sides in one list
+
+`request_source` pairs requests with `next()` operations. Its first stoppable form gave every
+`next()` operation type a stop callback and a `_cancel()` of its own, about 320 bytes per source
+type with its two tasks; one non-template base holding the callback, reaching the receiver through
+one function pointer whose null request means stopped, brought that to about 205, against 187
+without stopping. Stopping adds 138 bytes to the first source where the program has other stop
+callbacks and 192 where it has none. Requests and waiting `next()`s are never there at once, so
+one list and a `bool` serve both: 4 bytes of RAM less than two lists, and 20 to 46 bytes of flash.
+An awaiter only for tasks in place of the sender cost 6 bytes more at one source and 202 less at
+eight, and was declined.
+
+`next()` gives an owning handle whose destructor completes an unanswered request as stopped, so
+that the sender is released when the answering task is destroyed. Against a plain pointer that is
+118 bytes for one source and about 114 per further one, of which 16 and about 11 are the stopped
+row that every answer set then needs. A handle that empties itself before that completion, for a
+receiver that destroys it again, was 14 bytes more at one source and 40 at four, and was declined:
+the second destruction is the caller's undefined behaviour. A handle that also notices a destroyed
+sender, as a one-element `zll::ll_list`, was 126 bytes more at one source and 368 at eight. One
+release function for all source types saved 2 bytes at one source and 138 at eight (18 and 270 at
+`-Og`) for an entry type of its own, and was declined: most of the cost is the coroutine moving and
+destroying the handle (`doc/plans/request_source.md`).
+
 ### An operation state's constructor runs at every call site
 
 `co_await sender` constructs the operation state inside the coroutine frame, inlined at the
