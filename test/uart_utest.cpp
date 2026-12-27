@@ -79,61 +79,65 @@ enum class uart_status
 
 /// Mock UART peripheral. transmit() hands the data to a thread that raises the TX interrupt; the
 /// transmitted command picks the reply (echo, error, partial, silent), which a second thread
-/// receives before it raises the RX interrupt.
+/// receives before it raises the RX interrupt. The two interrupts overlap, as they do on hardware
+/// where one may preempt the other.
 ///
-/// An interrupt runs with `cpu_mtx` locked, so locking it masks interrupts. The lock nests.
+/// The TX interrupt runs with `tx_irq_mtx` locked, the RX interrupt with `rx_irq_mtx`, so locking
+/// one masks that interrupt. The locks nest.
 struct uart_peripheral
 {
         uart_peripheral(
             std::function< void() >              on_tx_irq,
             std::function< void( uart_error ) >  on_tx_err,
+            std::function< void() >              on_rx_pended,
             std::function< void( std::size_t ) > on_rx_irq,
             std::function< void( uart_error ) >  on_rx_err )
           : on_tx_irq( std::move( on_tx_irq ) )
           , on_tx_err( std::move( on_tx_err ) )
+          , on_rx_pended( std::move( on_rx_pended ) )
           , on_rx_irq( std::move( on_rx_irq ) )
           , on_rx_err( std::move( on_rx_err ) )
         {
         }
 
-        /// Runs `isr` as an interrupt that finishes one job of this peripheral.
-        template < typename F >
-        void interrupt( F isr )
+        [[nodiscard]] std::scoped_lock< std::recursive_mutex, std::recursive_mutex > mask_irqs()
         {
-                {
-                        std::lock_guard lg{ cpu_mtx };
-                        isr();
-                        --jobs;
-                        irq_seen = true;
-                }
-                irq_cv.notify_one();
+                return std::scoped_lock{ tx_irq_mtx, rx_irq_mtx };
         }
 
         /// Blocks until an interrupt has run since the last call. Returns false when none has and
         /// none is coming. Interrupts must not be masked.
         bool wait_irq()
         {
-                std::unique_lock lk{ cpu_mtx };
+                std::unique_lock lk{ jobs_mtx };
                 irq_cv.wait( lk, [&] {
                         return irq_seen || jobs == 0;
                 } );
                 return std::exchange( irq_seen, false );
         }
 
-        /// Interrupts must be masked.
+        /// The TX interrupt must be masked.
         uart_status transmit( std::span< uint8_t > data )
         {
                 bool expected = false;
                 if ( !tx_active.compare_exchange_strong( expected, true ) )
                         return uart_status::busy;
-                ++jobs;
-                tx_jq.emplace_back(
-                    [data = std::vector< uint8_t >( data.begin(), data.end() ), this] {
-                            interrupt( [&] {
-                                    do_reply( data );
-                            } );
-                    } );
+                raise_tx( [data = std::vector< uint8_t >( data.begin(), data.end() ), this] {
+                        do_reply( data );
+                } );
                 return uart_status::ok;
+        }
+
+        /// Raises the RX interrupt from software, as `NVIC_SetPendingIRQ()` does: once, however
+        /// often it is called before the interrupt runs.
+        void pend_rx_irq()
+        {
+                if ( set_rx_pended( true ) )
+                        return;
+                raise_rx( [this] {
+                        set_rx_pended( false );
+                        on_rx_pended();
+                } );
         }
 
         void do_reply( std::span< uint8_t const > data )
@@ -141,27 +145,23 @@ struct uart_peripheral
                 auto schedule_rx = [&]( std::string sv ) {
                         this->on_tx_irq();
 
-                        ++jobs;
-                        rx_jq.emplace_back( [sv = std::move( sv ), this] {
-                                interrupt( [&] {
-                                        if ( rx_buff.empty() )
-                                                std::abort();
-                                        if ( rx_buff.size() < sv.size() )
-                                                std::abort();
-                                        std::memcpy( rx_buff.data(), sv.data(), sv.size() );
-                                        this->on_rx_irq( sv.size() );
-                                } );
+                        raise_rx( [sv = std::move( sv ), this] {
+                                if ( !rx_active )
+                                        std::abort();
+                                if ( rx_buff.size() < sv.size() )
+                                        std::abort();
+                                std::memcpy( rx_buff.data(), sv.data(), sv.size() );
+                                this->on_rx_irq( sv.size() );
                         } );
                 };
 
                 auto schedule_err = [&]( uart_error e ) {
                         this->on_tx_irq();
 
-                        ++jobs;
-                        rx_jq.emplace_back( [e, this] {
-                                interrupt( [&] {
-                                        this->on_rx_err( e );
-                                } );
+                        raise_rx( [e, this] {
+                                if ( !rx_active )
+                                        std::abort();
+                                this->on_rx_err( e );
                         } );
                 };
 
@@ -238,13 +238,12 @@ struct uart_peripheral
                 }
         };
 
-        std::recursive_mutex        cpu_mtx;
-        std::condition_variable_any irq_cv;
-        bool                        irq_seen = false;
-        // Transmissions and replies whose interrupt has not run yet.
-        int                                  jobs = 0;
+        std::recursive_mutex tx_irq_mtx;
+        std::recursive_mutex rx_irq_mtx;
+
         std::function< void() >              on_tx_irq;
         std::function< void( uart_error ) >  on_tx_err;
+        std::function< void() >              on_rx_pended;
         std::function< void( std::size_t ) > on_rx_irq;
         std::function< void( uart_error ) >  on_rx_err;
 
@@ -252,10 +251,55 @@ struct uart_peripheral
         std::atomic< bool >  rx_active = false;
         std::span< uint8_t > rx_buff;
 
+        // Guards `rx_pended`, `irq_seen` and `jobs`.
+        std::mutex              jobs_mtx;
+        std::condition_variable irq_cv;
+        bool                    rx_pended = false;
+        bool                    irq_seen  = false;
+        // Interrupts that have been raised and have not finished.
+        int jobs = 0;
+
         // Destroyed first, which joins their threads. A TX job queues RX jobs, so `tx_jq` goes
         // before `rx_jq`.
         job_queue rx_jq;
         job_queue tx_jq;
+
+private:
+        /// Returns the previous value. The lock orders the flag with the cursors: a pend that finds
+        /// it set is seen by the interrupt that clears it.
+        bool set_rx_pended( bool val )
+        {
+                std::lock_guard lg{ jobs_mtx };
+                return std::exchange( rx_pended, val );
+        }
+
+        void raise_tx( std::function< void() > isr )
+        {
+                raise( tx_jq, tx_irq_mtx, std::move( isr ) );
+        }
+
+        void raise_rx( std::function< void() > isr )
+        {
+                raise( rx_jq, rx_irq_mtx, std::move( isr ) );
+        }
+
+        void raise( job_queue& jq, std::recursive_mutex& irq_mtx, std::function< void() > isr )
+        {
+                {
+                        std::lock_guard lg{ jobs_mtx };
+                        ++jobs;
+                }
+                jq.emplace_back( [this, &irq_mtx, isr = std::move( isr )] {
+                        {
+                                std::lock_guard irq{ irq_mtx };
+                                isr();
+                                std::lock_guard lg{ jobs_mtx };
+                                --jobs;
+                                irq_seen = true;
+                        }
+                        irq_cv.notify_one();
+                } );
+        }
 };
 
 /// Transaction payload for the UART driver. Carries the buffer, usage counters,
@@ -285,10 +329,12 @@ struct uart_trans
 ///
 /// Owns an `ll_source<uart_trans>` for scheduling transactions and a
 /// `pipeline_buffer` (capacity 4) for managing in-flight ones. The driver
-/// wires four ISR callbacks from `uart_peripheral` to advance the buffer cursors:
+/// wires the ISR callbacks from `uart_peripheral`. The TX interrupt advances only the tx cursor and
+/// the RX interrupt only the rx cursor, so either may preempt the other:
 ///
-///   on_tx_complete_irq  — TX DMA done, advance tx cursor
-///   on_tx_error_irq     — TX NACK, record error and advance tx cursor
+///   on_tx_complete_irq  — TX DMA done, advance tx cursor and pend the RX interrupt
+///   on_tx_error_irq     — TX NACK, record error, advance tx cursor and pend the RX interrupt
+///   dispatch_rx         — RX interrupt pended by TX, start receiving the next reply
 ///   on_rx_complete_irq  — RX DMA done, record size and advance rx cursor
 ///   on_rx_error_irq     — RX error, record error and advance rx cursor
 ///
@@ -312,7 +358,7 @@ struct uart
                 CHECK( _trnxs.has_tx() );
                 _trnxs.tx_done();
                 _handle.tx_active = false;
-                dispatch_rx();
+                _handle.pend_rx_irq();
                 dispatch_tx();
         }
 
@@ -322,7 +368,7 @@ struct uart
                 _trnxs.tx_front()->data.err = e;
                 _trnxs.tx_done();
                 _handle.tx_active = false;
-                dispatch_rx();
+                _handle.pend_rx_irq();
                 dispatch_tx();
         }
 
@@ -342,6 +388,7 @@ struct uart
                 dispatch_rx();
         }
 
+        /// Starts the next transmission. The TX interrupt must be running or masked.
         void dispatch_tx()
         {
                 if ( !_trnxs.has_tx() )
@@ -350,6 +397,8 @@ struct uart
                 _handle.transmit( n->data.buffer.subspan( 0, n->data.tx_used ) );
         }
 
+        /// Starts receiving the next reply and skips transactions whose transmission failed. Called
+        /// from the RX interrupt only, the one owner of the `rx` cursor.
         void dispatch_rx()
         {
                 while ( _trnxs.has_rx() ) {
@@ -378,7 +427,7 @@ struct uart
 
                 {
                         // The TX interrupt dispatches too.
-                        std::lock_guard irq_off{ _handle.cpu_mtx };
+                        std::lock_guard irq_off{ _handle.tx_irq_mtx };
                         if ( !_handle.tx_active )
                                 dispatch_tx();
                 }
@@ -405,6 +454,9 @@ struct uart
             },
             [this]( uart_error e ) {
                     on_tx_error_irq( e );
+            },
+            [this] {
+                    dispatch_rx();
             },
             [this]( std::size_t s ) {
                     on_rx_complete_irq( s );
@@ -459,7 +511,7 @@ struct uart_test_context
         void run_until( std::function< bool() > condition )
         {
                 auto holds = [&] {
-                        std::lock_guard irq_off{ u._handle.cpu_mtx };
+                        auto irq_off = u._handle.mask_irqs();
                         return condition();
                 };
                 while ( !holds() ) {
@@ -725,9 +777,9 @@ TEST_CASE( "Test_Transaction_InFlight_Cancellation_Ignored" )
 
         op.start();
         t.run_until( [&] {
-                return t.u._trnxs.tx == 1;
+                return t.u._handle.rx_active.load();
         } );
-        CHECK( t.u._trnxs.tx == 1 );
+        CHECK( t.u._handle.rx_active );
 
         stop_src.request_stop();
         t.u.tick();
@@ -819,14 +871,14 @@ TEST_CASE( "Test_Transaction_Lifecyle_Indices" )
         check_cursors( 0, 0, 0, 0 );
 
         {
-                std::lock_guard irq_off{ t.u._handle.cpu_mtx };
+                auto irq_off = t.u._handle.mask_irqs();
                 t.u.tick();
                 CHECK( t.u._handle.tx_active );
                 check_cursors( 1, 0, 0, 0 );
         }
 
         t.run_until( [&] {
-                return t.u._trnxs.tx == 1;
+                return t.u._handle.rx_active.load();
         } );
         CHECK( t.u._handle.rx_active );
         check_cursors( 1, 1, 0, 0 );
@@ -849,7 +901,7 @@ TEST_CASE( "Test_Transaction_Busy_Transmit" )
         op.start();
 
         {
-                std::lock_guard irq_off{ t.u._handle.cpu_mtx };
+                auto irq_off = t.u._handle.mask_irqs();
 
                 // The peripheral is busy with a transmission of its own.
                 t.u._handle.tx_active = true;
@@ -1085,7 +1137,7 @@ TEST_CASE( "Test_Transaction_FlowControl" )
         }
 
         {
-                std::lock_guard irq_off{ t.u._handle.cpu_mtx };
+                auto irq_off = t.u._handle.mask_irqs();
 
                 // Fills the buffer, the 5th transaction stays in the source.
                 t.u.tick();
@@ -1281,6 +1333,54 @@ TEST_CASE( "Test_UART_Concurrency_Stress" )
                 total_completed += ctx->completed;
 
         CHECK( total_completed == count );
+        CHECK( t.u._trnxs.empty() );
+}
+
+TEST_CASE( "Test_UART_Tx_Errors_Among_Replies" )
+{
+        // A failed transmission is skipped in the RX stage while replies to its neighbours arrive.
+        uart_test_context t;
+
+        struct op_context
+        {
+                uint8_t    buffer[42];
+                int        value  = 0;
+                int        errors = 0;
+                uart_error error  = uart_error::none;
+        };
+        std::vector< op_context > contexts( 10'000 );
+
+        std::vector< decltype( t.u.transact( {}, 0 ).connect( capturing_receiver{} ) ) > ops;
+        ops.reserve( contexts.size() );
+
+        std::string const reqs[] = { "echo:x", "err:nack", "err:nack", "err:parity" };
+        for ( std::size_t i = 0; i < contexts.size(); ++i ) {
+                auto&       c   = contexts[i];
+                auto const& req = reqs[i % std::size( reqs )];
+                std::memcpy( c.buffer, req.data(), req.size() );
+                ops.push_back( t.u.transact( c.buffer, req.size() )
+                                   .connect(
+                                       capturing_receiver{
+                                           .value_count = &c.value,
+                                           .error_count = &c.errors,
+                                           .error_value = &c.error } ) );
+                ops.back().start();
+        }
+
+        t.run_until( [&] {
+                return contexts.back().value + contexts.back().errors > 0;
+        } );
+
+        uart_error const expected[] = {
+            uart_error::none, uart_error::nack, uart_error::nack, uart_error::parity };
+        for ( std::size_t i = 0; i < contexts.size(); ++i ) {
+                CAPTURE( i );
+                auto const& c = contexts[i];
+                auto        e = expected[i % std::size( expected )];
+                CHECK( c.value == ( e == uart_error::none ? 1 : 0 ) );
+                CHECK( c.errors == ( e == uart_error::none ? 0 : 1 ) );
+                CHECK( c.error == e );
+        }
         CHECK( t.u._trnxs.empty() );
 }
 
