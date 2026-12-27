@@ -4910,9 +4910,11 @@ struct _promise_type
         _promise_type( _promise_type const& )            = delete;
         _promise_type& operator=( _promise_type const& ) = delete;
 
-        void*
-        operator new( std::size_t const sz, task_context auto&& ctx, auto&&... /*args*/ ) noexcept
+        void* operator new( std::size_t const sz, auto&& ctx, auto&&... /*args*/ ) noexcept
         {
+                static_assert(
+                    task_context< decltype( ctx ) >,
+                    "the first argument of a task's coroutine must satisfy ecor::task_context; for a member function, that is the object" );
                 static_assert(
                     alignof( _promise_type ) <= alignof( std::max_align_t ),
                     "Unsupported alignment" );
@@ -4931,9 +4933,11 @@ struct _promise_type
         }
 
         /// Construct the promise base by extracting the task core from the context argument and
-        /// initializing the token.
-        _promise_type( task_context auto&& ctx, auto&&... s )
-          : _promise_type( _tag< task_core >{}, get_task_core( ctx ) )
+        /// initializing the token. `operator new` checks that `ctx` is a context. Without the cast,
+        /// a query result that has to be converted to `task_core&` would select this constructor
+        /// again.
+        _promise_type( auto&& ctx, auto&&... s )
+          : _promise_type( _tag< task_core >{}, static_cast< task_core& >( get_task_core( ctx ) ) )
         {
                 this->trace.on_promise_construct( *this, ctx, s... );
         }
@@ -7275,8 +7279,8 @@ concept _has_adl_async_destroy = requires( Ctx& ctx, T& obj ) {
 ///
 /// The returned type must be a sender. The member is preferred over a free function.
 ///
-/// A member `async_destroy` may return an `ecor::task`, but not be its coroutine, for the reason
-/// given at `handle`.
+/// A member `async_destroy` that is a task's coroutine takes its context from the object, not
+/// from `ctx`; see `handle`.
 struct _async_destroy_t
 {
         template < typename Ctx, typename T >
@@ -9853,10 +9857,9 @@ concept _has_adl_handle = requires( Ctx& ctx, H& h, E& e ) {
 /// The returned type must be a sender, and the same sender type for every event the handler
 /// accepts — see `pump_config::sender_type`. The member is preferred over a free function.
 ///
-/// A member `handle` may not itself be a coroutine returning `ecor::task`: a task's promise
-/// takes the coroutine's first argument as its context, and for a member function that
-/// argument is `this`. A member may still *return* a task produced by a free coroutine
-/// function, and the ADL form has no such restriction since the context is genuinely first.
+/// A task takes its context from its coroutine's first argument, which for a member `handle`
+/// is the handler, not `ctx`. A member whose task is to use `ctx` returns the task of a free or
+/// `static` coroutine that takes `ctx` first; the ADL form can be that coroutine itself.
 struct _handle_t
 {
         template < typename Ctx, typename H, typename E >

@@ -43,16 +43,18 @@ TEST_CASE( "my test" )
 }
 ```
 
-### `ecor::task<T>` is not a lambda return type
+### A task's coroutine is not a lambda
 
-`ecor::task<T>` is a coroutine type that requires a `task_ctx&` as its **first argument**. It cannot
-be used as the return type of a lambda or a local function defined inside a test case.
+A task takes its context from the coroutine's first argument, which for a lambda is the lambda
+object; see
+[Member Functions and Lambdas as Tasks](README.md#member-functions-and-lambdas-as-tasks). clang
+accepts such a lambda, GCC does not.
 
 **Wrong:**
 ```cpp
 TEST_CASE( "my test" )
 {
-    auto coro = []( task_ctx& ctx ) -> ecor::task<void> {  // ERROR: lambdas can't return coroutines
+    auto coro = []( task_ctx& ctx ) -> ecor::task<void> {  // ERROR on GCC: the lambda comes first
         co_return;
     };
 }

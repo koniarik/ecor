@@ -10370,6 +10370,56 @@ TEST_CASE( "task_context - custom context with extra state" )
         CHECK_EQ( result, 7 );
 }
 
+namespace
+{
+        /// Context whose queries return types derived from the core and the memory resource.
+        struct _derived_core_ctx
+        {
+                struct core_t : ecor::task_core
+                {
+                };
+                struct alloc_t : ecor::task_memory_resource
+                {
+                        using ecor::task_memory_resource::task_memory_resource;
+                };
+
+                core_t  core;
+                alloc_t alloc;
+
+                _derived_core_ctx( auto& mem )
+                  : alloc( mem )
+                {
+                }
+
+                core_t& query( ecor::get_task_core_t ) noexcept
+                {
+                        return core;
+                }
+                alloc_t& query( ecor::get_memory_resource_t ) noexcept
+                {
+                        return alloc;
+                }
+        };
+}  // namespace
+
+static ecor::task< void > derived_core_f( _derived_core_ctx&, bool& ran )
+{
+        ran = true;
+        co_return;
+}
+
+TEST_CASE( "task_context - a context may return a type derived from task_core" )
+{
+        nd_mem            mem;
+        _derived_core_ctx ctx{ mem };
+        bool              ran = false;
+
+        auto h = derived_core_f( ctx, ran ).connect( _dummy_receiver{} );
+        h.start();
+        CHECK( ctx.core.run_once() );
+        CHECK( ran );
+}
+
 TEST_CASE( "inplace_stop_source - basic functionality" )
 {
         // Test initial state

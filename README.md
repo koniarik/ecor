@@ -8,7 +8,7 @@
 
 ---
 
-Single-header C++20 coroutine and async execution library for embedded systems
+Single-header C++23 coroutine and async execution library for embedded systems
 
 </div>
 
@@ -123,8 +123,8 @@ argument**. `ecor::task_ctx` is the built-in type that satisfies this concept. T
 carries the scheduler (`task_core`) and the memory resource used to allocate the coroutine
 frame.
 
-Because the first argument is special and resolved at coroutine instantiation time, **lambda
-functions cannot be tasks**.
+For a member function or a lambda the first argument is the object, see
+[Member Functions and Lambdas as Tasks](#member-functions-and-lambdas-as-tasks).
 
 > For how to implement a custom context type, see [Custom Task Context](#custom-task-context).
 
@@ -202,6 +202,115 @@ void run_forever(ecor::task_ctx& ctx)
     }
 }
 ```
+
+## Member Functions and Lambdas as Tasks
+
+Before the body of a task runs, ecor receives the arguments of its coroutine and takes the
+**first** one as the context: it allocates the coroutine frame from the context's memory resource
+and schedules the task on its `task_core`. The type of that argument must satisfy
+`ecor::task_context`. The arguments after it are ordinary.
+
+C++ counts the object of a non-static member function as its first argument, before those in the
+parentheses. A member function can therefore be a task's coroutine if and only if its class
+satisfies `ecor::task_context`; otherwise it does not compile:
+
+| Coroutine | First argument | Can be a task |
+|---|---|---|
+| Free function, `static` member function | first in the parentheses | yes |
+| Non-static member function | the object | when the object's type is a context |
+| Lambda | typically the lambda itself | no: it does not satisfy `ecor::task_context` |
+| `static` lambda, which captures nothing | first in the parentheses | yes |
+
+```cpp
+struct tmp102 {
+    ecor::task<int> read(ecor::task_ctx& ctx) { co_return 25; }  // error: a tmp102 is no context
+};
+
+// A free function: the context comes first, then the sensor.
+ecor::task<int> read(ecor::task_ctx& ctx, tmp102& sensor) { co_return 25; }
+
+struct board : ecor::task_ctx {
+    using ecor::task_ctx::task_ctx;
+
+    // Called as `b.blink(3)`: the board is the context, `times` an ordinary argument.
+    ecor::task<void> blink(int times)
+    {
+        for (int i = 0; i < times; ++i) {
+            toggle_led();
+            co_await ecor::suspend;
+        }
+    }
+};
+
+auto blink_once = [](ecor::task_ctx& ctx) static -> ecor::task<void> {
+    toggle_led();
+    co_return;
+};
+```
+
+### Who Provides the Memory
+
+Suppose a logger task and a thermostat task both call `read()` of one `tmp102`. Either the sensor
+is the context and holds the memory, or `read()` takes the context of its caller:
+
+| | The sensor is the context: `sensor.read()` | The caller passes it: `sensor.read(ctx)` |
+|---|---|---|
+| The sensor stores | a buffer for the frames and a `task_core` | nothing |
+| The frame of a call is in | the sensor's buffer | the caller's context |
+| The call runs on | the sensor's `task_core` | the caller's `task_core` |
+
+Two calls at once need two frames. The sensor's buffer was sized by the sensor's author, who does
+not know how many tasks call: with room for one frame, the second call fails with
+`task_error::task_allocation_failure` however much memory the application has left, and room for
+more is reserved for this sensor alone. The sensor's `task_core` is one more scheduler for the main
+loop to run. With the caller's context, each task pays for its own calls from the buffer that the
+application sized for all of its tasks, see [Memory Management](#memory-management).
+
+A sensor can instead be a context that only refers to the application's memory and `task_core`.
+Its calls then share the application's buffer, at the cost of a reference in every such object, and
+no caller can use a context of its own.
+
+Prefer the caller's context, and keep member coroutines for a type that is the application's
+[context](#custom-task-context), like `board`. ecor does the same where it calls your code:
+`handle()` and `async_destroy()` receive the context.
+
+### Member Functions That Take the Context
+
+To use the caller's context, the coroutine takes it first and the object after it. That makes it a
+free function or a `static` member, called as `tmp102::read(ctx, sensor)`.
+
+A member can wrap it to keep the call `sensor.read(ctx)`, and a virtual function has to, since it
+cannot be `static`. The wrapper is not a coroutine: it has no `co_await` or `co_return`, and returns
+the task of the `static` function:
+
+```cpp
+struct temp_sensor {
+    virtual ecor::task<int> read(ecor::task_ctx& ctx) = 0;
+};
+
+struct tmp102 : temp_sensor {
+    int offset = 0;
+
+    // Not a coroutine: returns the task of read_impl().
+    ecor::task<int> read(ecor::task_ctx& ctx) override { return read_impl(ctx, *this); }
+
+private:
+    static ecor::task<int> read_impl(ecor::task_ctx& ctx, tmp102& self)
+    {
+        co_await ecor::suspend;
+        co_return read_temperature_sensor() + self.offset;
+    }
+};
+
+ecor::task<void> log_temperature(ecor::task_ctx& ctx, temp_sensor& sensor)
+{
+    int celsius = co_await sensor.read(ctx);
+    process_temperature(celsius);
+}
+```
+
+The wrapper has no frame, so a call allocates once. The task refers to the sensor, which must
+outlive it.
 
 ## Event Sources — `ll_source`
 
@@ -1579,8 +1688,8 @@ ecor::ll_source<ecor::unit, ecor::set_value_t()> driver_src;
 auto async_destroy(ecor::task_ctx& ctx, driver& d) { return driver_src.schedule(); }
 ```
 
-Both can return any sender, but only the free function can be a coroutine; see
-[Writing a handler](#writing-a-handler).
+Both can return any sender. The free function can be a task's coroutine; a member returns the task
+of one, see [Member Functions That Take the Context](#member-functions-that-take-the-context).
 
 ### Graceful Shutdown
 
@@ -2189,10 +2298,9 @@ ecor::task<void> handle(ecor::task_ctx& ctx, led_handler& h, int& ev)
 Every overload must return the **same** sender type, the one named by the configuration's
 `sender_type`. That is what lets the pump hold a single operation state whatever the event was.
 
-> **A member `handle()` cannot itself be a coroutine returning `ecor::task`.** A task's promise
-> takes the coroutine's *first* argument as its context, and for a member function that argument
-> is `this` — you get an error about the handler having no `query` member. A member may still
-> *return* a task produced by a free or `static` coroutine:
+For its task to take the context the pump passes, a member `handle()` returns the task of a
+`static` or free coroutine; see
+[Member Functions That Take the Context](#member-functions-that-take-the-context):
 
 ```cpp
 struct led_handler
