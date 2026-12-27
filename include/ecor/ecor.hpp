@@ -7739,7 +7739,13 @@ private:
 ///   - rx - deliver: Transactions that have received a reply and are awaiting to be taken out (main
 ///     loop delivers completion to the receiver).
 ///
-/// Cursors use std::atomic for safe cross-context access (main loop vs ISR).
+/// Each cursor is advanced from one context only: `push()` and `pop()` from the main loop,
+/// `tx_done()` from the TX interrupt, `rx_done()` from the RX interrupt. Under that rule the
+/// interrupts may preempt each other and the main loop anywhere. Two contexts may share a cursor
+/// only if neither can preempt the other.
+///
+/// Contexts on different cores or threads need a lock around a cursor and a flag of their own, such
+/// as "transmitter busy": without it, each side may miss what the other just wrote.
 ///
 /// - `T`: Element type (must be trivial).
 /// - `N`: Buffer capacity (must be a power of 2, < 65536).
@@ -7754,64 +7760,64 @@ struct pipeline_buffer
 
         [[nodiscard]] bool full() const noexcept
         {
-                return static_cast< uint16_t >( enqueue - deliver ) == N;
+                return static_cast< uint16_t >( _own( enqueue ) - _other( deliver ) ) == N;
         }
 
         void push( T val ) noexcept
         {
                 // An interrupt may read the element as soon as `enqueue` covers it.
-                _data[enqueue % N] = val;
-                enqueue++;
+                _data[_own( enqueue ) % N] = val;
+                _advance( enqueue );
         }
 
         [[nodiscard]] bool empty() const noexcept
         {
-                return deliver == enqueue;
+                return _other( deliver ) == _other( enqueue );
         }
 
         [[nodiscard]] bool has_tx() const noexcept
         {
-                return tx != enqueue;
+                return _own( tx ) != _other( enqueue );
         }
 
         T& tx_front() noexcept
         {
-                return _data[tx % N];
+                return _data[_own( tx ) % N];
         }
 
         void tx_done() noexcept
         {
-                tx++;
+                _advance( tx );
         }
 
         [[nodiscard]] bool has_rx() const noexcept
         {
-                return rx != tx;
+                return _own( rx ) != _other( tx );
         }
 
         T& rx_front() noexcept
         {
-                return _data[rx % N];
+                return _data[_own( rx ) % N];
         }
 
         void rx_done() noexcept
         {
-                rx++;
+                _advance( rx );
         }
 
         [[nodiscard]] bool has_deliver() const noexcept
         {
-                return deliver != rx;
+                return _own( deliver ) != _other( rx );
         }
 
         T& deliver_front() noexcept
         {
-                return _data[deliver % N];
+                return _data[_own( deliver ) % N];
         }
 
         void pop() noexcept
         {
-                deliver++;
+                _advance( deliver );
         }
 
         std::atomic< uint16_t > deliver = 0;
@@ -7820,6 +7826,26 @@ struct pipeline_buffer
         std::atomic< uint16_t > enqueue = 0;
 
 private:
+        using _cursor = std::atomic< uint16_t >;
+
+        /// Value of a cursor that only the calling context advances.
+        ECOR_FORCE_INLINE static uint16_t _own( _cursor const& c ) noexcept
+        {
+                return c.load( std::memory_order_relaxed );
+        }
+
+        /// Value of a cursor another context may advance. Pairs with `_advance()`: what that
+        /// context wrote before it advanced the cursor is visible after.
+        ECOR_FORCE_INLINE static uint16_t _other( _cursor const& c ) noexcept
+        {
+                return c.load( std::memory_order_acquire );
+        }
+
+        static void _advance( _cursor& c ) noexcept
+        {
+                c.store( static_cast< uint16_t >( _own( c ) + 1 ), std::memory_order_release );
+        }
+
         T _data[N];
 };
 

@@ -1331,6 +1331,26 @@
    2312,
    0
   ],
+  "pipeline/bufs=1,types=1": [
+   248,
+   24
+  ],
+  "pipeline/bufs=2,types=1": [
+   476,
+   48
+  ],
+  "pipeline/bufs=2,types=n": [
+   488,
+   48
+  ],
+  "pipeline/bufs=4,types=1": [
+   810,
+   96
+  ],
+  "pipeline/bufs=4,types=n": [
+   972,
+   96
+  ],
   "program/coros=100,types=5,holders=10,queues=1,qtypes=4,ll=5,seq=2,lto=0": [
    130776,
    49292

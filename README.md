@@ -664,16 +664,18 @@ void buffer_example() {
         buffer.push(entry);
     }
 
-    // 2. Start TX for queued entries
-    while (buffer.has_tx()) {
+    // 2. Start TX when the hardware is idle
+    if (buffer.has_tx()) {
         // Start hardware transmission for buffer.tx_front()
-        buffer.tx_done();
     }
 
-    // 3. ISR marks RX complete
+    // 3. TX interrupt marks TX complete
+    // buffer.tx_done();
+
+    // 4. RX interrupt marks RX complete
     // buffer.rx_done();
 
-    // 4. Deliver completions back to receivers
+    // 5. Deliver completions back to receivers
     while (buffer.has_deliver()) {
         auto* entry = buffer.deliver_front();
         entry->set_value(0);  // complete with reply
@@ -693,10 +695,13 @@ pie title pipeline_buffer (capacity 8, 3 in-flight)
     "free slots" : 5
 ```
 
-> **ISR safety:** `pipeline_buffer` uses `std::atomic` cursors. On single-word architectures
-> (e.g. ARM Cortex-M), these compile to plain loads/stores with no overhead. Stop tokens
-> are only checked while an entry is still in the `ll_source` linked list; once it is moved
-> into a `pipeline_buffer`, the driver is fully responsible for completing it.
+> **ISR safety:** advance each cursor from one context only: `push()` and `pop()` from the main
+> loop, `tx_done()` from the TX interrupt, `rx_done()` from the RX interrupt. The interrupts may
+> then preempt each other. On ARM Cortex-M the cursors compile to loads and stores with memory
+> barriers.
+>
+> Stop tokens are only checked while an entry is still in the `ll_source` linked list; once it is
+> moved into a `pipeline_buffer`, the driver is fully responsible for completing it.
 
 ## Sequential Source - Ordered Event Processing
 
