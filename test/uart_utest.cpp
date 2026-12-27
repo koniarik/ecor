@@ -27,12 +27,12 @@
 
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <exception>
 #include <functional>
 #include <iostream>
 #include <list>
 #include <mutex>
-#include <semaphore>
 #include <string>
 #include <thread>
 #include <vector>
@@ -44,8 +44,8 @@
 /// ecor transaction abstraction. The design mirrors what a production embedded
 /// driver would look like:
 ///
-///   uart_peripheral  — mock hardware that simulates async TX/RX with background
-///                       threads (stands in for DMA + ISR on real hardware)
+///   uart_peripheral  — mock hardware whose background threads finish TX and RX and
+///                       raise the interrupts (stands in for DMA + ISR)
 ///   uart_trans       — transaction payload: buffer, TX/RX sizes, error, timeout
 ///   uart             — the driver: owns an ll_source and a
 ///                       trnx_circular_buffer, wires ISR callbacks to the
@@ -58,8 +58,6 @@
 
 namespace ecor
 {
-
-using namespace std::chrono_literals;
 
 /// UART error flags, matching typical hardware register bit positions.
 enum class uart_error : uint32_t
@@ -79,14 +77,11 @@ enum class uart_status
 };
 
 
-/// Mock UART peripheral that simulates asynchronous TX and RX using background
-/// threads. Each transmit() call enqueues work on a job queue thread; when that
-/// work completes it parses the transmitted command string and schedules an
-/// appropriate RX reply (echo, error, slow, partial, silent).
+/// Mock UART peripheral. transmit() hands the data to a thread that raises the TX interrupt; the
+/// transmitted command picks the reply (echo, error, partial, silent), which a second thread
+/// receives before it raises the RX interrupt.
 ///
-/// The cpu_mtx simulates the "interrupt fires on the main CPU" constraint:
-/// ISR callbacks (on_tx_irq, on_rx_irq, etc.) are always called under that lock,
-/// and the main-loop tick() must also hold it when reading shared state.
+/// An interrupt runs with `cpu_mtx` locked, so locking it masks interrupts. The lock nests.
 struct uart_peripheral
 {
         uart_peripheral(
@@ -101,51 +96,72 @@ struct uart_peripheral
         {
         }
 
-        void delay( int iterations = -1 )
+        /// Runs `isr` as an interrupt that finishes one job of this peripheral.
+        template < typename F >
+        void interrupt( F isr )
         {
-                auto x = ( iterations == -1 ) ? std::rand() % 42 : iterations;
-                for ( int i = 0; i < x; i++ )
-                        asm( "nop" );
+                {
+                        std::lock_guard lg{ cpu_mtx };
+                        isr();
+                        --jobs;
+                        irq_seen = true;
+                }
+                irq_cv.notify_one();
         }
 
+        /// Blocks until an interrupt has run since the last call. Returns false when none has and
+        /// none is coming. Interrupts must not be masked.
+        bool wait_irq()
+        {
+                std::unique_lock lk{ cpu_mtx };
+                irq_cv.wait( lk, [&] {
+                        return irq_seen || jobs == 0;
+                } );
+                return std::exchange( irq_seen, false );
+        }
+
+        /// Interrupts must be masked.
         uart_status transmit( std::span< uint8_t > data )
         {
                 bool expected = false;
                 if ( !tx_active.compare_exchange_strong( expected, true ) )
                         return uart_status::busy;
+                ++jobs;
                 tx_jq.emplace_back(
                     [data = std::vector< uint8_t >( data.begin(), data.end() ), this] {
-                            delay();
-                            std::lock_guard lg{ cpu_mtx };
-                            do_reply( data );
+                            interrupt( [&] {
+                                    do_reply( data );
+                            } );
                     } );
                 return uart_status::ok;
         }
 
         void do_reply( std::span< uint8_t const > data )
         {
-                auto schedule_rx = [&]( std::string sv, int delay_iters = -1 ) {
+                auto schedule_rx = [&]( std::string sv ) {
                         this->on_tx_irq();
 
-                        rx_jq.emplace_back( [sv = std::move( sv ), delay_iters, this] {
-                                delay( delay_iters );
-                                std::lock_guard lg{ cpu_mtx };
-                                if ( rx_buff.empty() )
-                                        std::abort();
-                                if ( rx_buff.size() < sv.size() )
-                                        std::abort();
-                                std::memcpy( rx_buff.data(), sv.data(), sv.size() );
-                                this->on_rx_irq( sv.size() );
+                        ++jobs;
+                        rx_jq.emplace_back( [sv = std::move( sv ), this] {
+                                interrupt( [&] {
+                                        if ( rx_buff.empty() )
+                                                std::abort();
+                                        if ( rx_buff.size() < sv.size() )
+                                                std::abort();
+                                        std::memcpy( rx_buff.data(), sv.data(), sv.size() );
+                                        this->on_rx_irq( sv.size() );
+                                } );
                         } );
                 };
 
                 auto schedule_err = [&]( uart_error e ) {
                         this->on_tx_irq();
 
+                        ++jobs;
                         rx_jq.emplace_back( [e, this] {
-                                delay();
-                                std::lock_guard lg{ cpu_mtx };
-                                this->on_rx_err( e );
+                                interrupt( [&] {
+                                        this->on_rx_err( e );
+                                } );
                         } );
                 };
 
@@ -173,9 +189,6 @@ struct uart_peripheral
                 } else if ( cmd == "silent" ) {
                         // Just complete TX, no RX scheduled
                         this->on_tx_irq();
-                } else if ( cmd == "slow" ) {
-                        int iters = std::stoi( std::string( arg ) );
-                        schedule_rx( "valid_resp", iters );
                 } else if ( cmd == "partial" ) {
                         int len = std::stoi( std::string( arg ) );
                         schedule_rx( std::string( len, 'X' ) );
@@ -196,46 +209,53 @@ struct uart_peripheral
         {
                 std::list< std::function< void() > > cbs;
                 std::mutex                           m;
-                std::counting_semaphore< 1024 >      cs{ 0 };
+                std::condition_variable_any          cv;
                 std::jthread                         thread{ [this]( std::stop_token st ) {
                         this->run( std::move( st ) );
                 } };
 
                 void emplace_back( std::function< void() > cb )
                 {
-                        std::lock_guard lg{ m };
-                        cbs.emplace_back( std::move( cb ) );
-                        cs.release();
+                        {
+                                std::lock_guard lg{ m };
+                                cbs.emplace_back( std::move( cb ) );
+                        }
+                        cv.notify_one();
                 }
 
                 void run( std::stop_token st )
                 {
-                        while ( !st.stop_requested() ) {
-                                if ( !cs.try_acquire_for( 10ms ) )
-                                        continue;
-                                auto f = [&] {
-                                        std::lock_guard lg{ m };
-                                        auto            f = std::move( cbs.front() );
-                                        cbs.pop_front();
-                                        return f;
-                                }();
+                        std::unique_lock lk{ m };
+                        while ( cv.wait( lk, st, [&] {
+                                return !cbs.empty();
+                        } ) ) {
+                                auto f = std::move( cbs.front() );
+                                cbs.pop_front();
+                                lk.unlock();
                                 f();
+                                lk.lock();
                         }
                 }
         };
 
-        std::mutex                           cpu_mtx;
+        std::recursive_mutex        cpu_mtx;
+        std::condition_variable_any irq_cv;
+        bool                        irq_seen = false;
+        // Transmissions and replies whose interrupt has not run yet.
+        int                                  jobs = 0;
         std::function< void() >              on_tx_irq;
         std::function< void( uart_error ) >  on_tx_err;
         std::function< void( std::size_t ) > on_rx_irq;
         std::function< void( uart_error ) >  on_rx_err;
 
-        job_queue           tx_jq;
-        std::atomic< bool > tx_active = false;
-
-        job_queue            rx_jq;
+        std::atomic< bool >  tx_active = false;
         std::atomic< bool >  rx_active = false;
         std::span< uint8_t > rx_buff;
+
+        // Destroyed first, which joins their threads. A TX job queues RX jobs, so `tx_jq` goes
+        // before `rx_jq`.
+        job_queue rx_jq;
+        job_queue tx_jq;
 };
 
 /// Transaction payload for the UART driver. Carries the buffer, usage counters,
@@ -346,7 +366,8 @@ struct uart
                 }
         }
 
-        void tick()
+        /// Returns true when it delivered a transaction: the next call may find room for another.
+        bool tick()
         {
                 while ( !_trnxs.full() ) {
                         auto* n = _source.query_next();
@@ -355,17 +376,24 @@ struct uart
                         _trnxs.push( n );
                 }
 
-                if ( !_handle.tx_active )
-                        dispatch_tx();
+                {
+                        // The TX interrupt dispatches too.
+                        std::lock_guard irq_off{ _handle.cpu_mtx };
+                        if ( !_handle.tx_active )
+                                dispatch_tx();
+                }
 
+                bool delivered = false;
                 while ( _trnxs.has_deliver() ) {
-                        auto* p = _trnxs.deliver_front();
+                        delivered = true;
+                        auto* p   = _trnxs.deliver_front();
                         _trnxs.pop();
                         if ( p->data.err != uart_error::none )
                                 p->_set_error( p->data.err );
                         else
                                 p->_set_value( p->data.buffer.subspan( 0, p->data.rx_used ) );
                 }
+                return delivered;
         }
 
         ll_source< uart_trans >                       _source;
@@ -425,15 +453,20 @@ struct uart_test_context
         nd_mem   mem;
         task_ctx ctx{ mem };
 
-        void run_until( std::function< bool() > condition, std::chrono::milliseconds timeout = 1s )
+        /// Runs the main loop until `condition` holds, sleeping until the next interrupt when there
+        /// is nothing to do. Returns early when no interrupt is coming that could change it.
+        /// Interrupts are masked while `condition` runs, so it never sees one half done.
+        void run_until( std::function< bool() > condition )
         {
-                auto start = std::chrono::steady_clock::now();
-                while ( !condition() ) {
-                        u.tick();
-                        ctx.core.run_once();
-                        if ( std::chrono::steady_clock::now() - start > timeout )
-                                break;
-                        std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+                auto holds = [&] {
+                        std::lock_guard irq_off{ u._handle.cpu_mtx };
+                        return condition();
+                };
+                while ( !holds() ) {
+                        if ( u.tick() || ctx.core.run_once() || holds() )
+                                continue;
+                        if ( !u._handle.wait_irq() )
+                                return;
                 }
         }
 };
@@ -560,6 +593,70 @@ struct _requeue_on_stop_receiver
         }
 };
 
+TEST_CASE( "pipeline_buffer - full() counts across the wrap of the cursors" )
+{
+        pipeline_buffer< int, 4 > b;
+
+        // Leaves the cursors two entries short of the end of their range.
+        for ( int i = 0; i < 0xFFFE; ++i ) {
+                b.push( i );
+                b.tx_done();
+                b.rx_done();
+                b.pop();
+        }
+        CHECK( b.empty() );
+
+        for ( int i = 0; i < 4; ++i ) {
+                CHECK_FALSE( b.full() );
+                b.push( i );
+        }
+        CHECK( b.full() );
+
+        for ( int i = 0; i < 4; ++i ) {
+                CHECK_EQ( b.tx_front(), i );
+                b.tx_done();
+                b.rx_done();
+                b.pop();
+                CHECK_FALSE( b.full() );
+        }
+        CHECK( b.empty() );
+}
+
+TEST_CASE( "pipeline_buffer - has_tx() covers only entries that are stored" )
+{
+        static constexpr unsigned             count    = 200'000;
+        static constexpr unsigned             capacity = 4096;
+        pipeline_buffer< unsigned, capacity > b;
+        unsigned                              stale = 0;
+
+        std::jthread irq{ [&] {
+                for ( unsigned i = 1; i <= count; ++i ) {
+                        while ( !b.has_tx() )
+                                std::this_thread::yield();
+                        if ( b.tx_front() != i )
+                                ++stale;
+                        b.tx_done();
+                }
+        } };
+
+        unsigned retired = 0;
+        for ( unsigned i = 1; i <= count; ++i ) {
+                while ( i - retired > capacity ) {
+                        if ( !b.has_rx() ) {
+                                std::this_thread::yield();
+                                continue;
+                        }
+                        b.rx_done();
+                        b.pop();
+                        ++retired;
+                }
+                b.push( i );
+        }
+        irq.join();
+
+        CHECK_EQ( stale, 0 );
+}
+
 TEST_CASE( "Test_Transaction_Basics" )
 {
         uart_test_context t;
@@ -615,8 +712,8 @@ TEST_CASE( "Test_Transaction_InFlight_Cancellation_Ignored" )
         int                 value   = 0;
         uint8_t             buffer[42];
 
-        // "slow:100000" causes a delay in the mock peripheral
-        std::string req = "slow:1000000";
+        // The peripheral sends no reply, the test raises the RX interrupt itself.
+        std::string req = "silent";
         std::memcpy( buffer, req.data(), req.size() );
 
         auto op = t.u.transact( buffer, req.size() )
@@ -627,23 +724,18 @@ TEST_CASE( "Test_Transaction_InFlight_Cancellation_Ignored" )
                               .stop_source   = &stop_src } );
 
         op.start();
+        t.run_until( [&] {
+                return t.u._trnxs.tx == 1;
+        } );
+        CHECK( t.u._trnxs.tx == 1 );
 
-        // Start transaction - this should put it in the pending queue
-        // and trigger the "slow" operation in the mock peripheral
-        t.u.tick();
-        t.ctx.core.run_once();  // Starts the operation
-
-        // The peripheral is now busy executing the delay.
-        // We request stop while it is running.
         stop_src.request_stop();
+        t.u.tick();
+        CHECK_FALSE( stopped );
+        CHECK_FALSE( value );
 
-        // Run untill completion or timeout
-        t.run_until(
-            [&] {
-                    return stopped || value;
-            },
-            100ms );
-
+        t.u.on_rx_complete_irq( 0 );
+        t.u.tick();
         CHECK_FALSE( stopped );
         CHECK( value );
 }
@@ -711,71 +803,39 @@ TEST_CASE( "Test_Transaction_Lifecyle_Indices" )
 {
         uart_test_context t;
         uint8_t           buffer[42];
-        std::string       req = "slow:1000000";
+        // The peripheral sends no reply, the test raises the RX interrupt itself.
+        std::string req = "silent";
         std::memcpy( buffer, req.data(), req.size() );
 
         auto op = t.u.transact( buffer, req.size() ).connect( _dummy_receiver{} );
         op.start();
 
-        // Initial state: buffer empty
-        CHECK( t.u._trnxs.deliver == 0 );
-        CHECK( t.u._trnxs.enqueue == 0 );
-        CHECK( t.u._trnxs.rx == 0 );
-        CHECK( t.u._trnxs.tx == 0 );
+        auto check_cursors = [&]( int enqueue, int tx, int rx, int deliver ) {
+                CHECK( t.u._trnxs.enqueue == enqueue );
+                CHECK( t.u._trnxs.tx == tx );
+                CHECK( t.u._trnxs.rx == rx );
+                CHECK( t.u._trnxs.deliver == deliver );
+        };
+        check_cursors( 0, 0, 0, 0 );
 
-        // Tick: moves from source to buffer (TX Ready).
-        // Note: tx/rx counters are racy here — the background mock thread can fire
-        // on_tx_complete_irq almost immediately (~0-41 nops), so tx may already be 1.
+        {
+                std::lock_guard irq_off{ t.u._handle.cpu_mtx };
+                t.u.tick();
+                CHECK( t.u._handle.tx_active );
+                check_cursors( 1, 0, 0, 0 );
+        }
+
+        t.run_until( [&] {
+                return t.u._trnxs.tx == 1;
+        } );
+        CHECK( t.u._handle.rx_active );
+        check_cursors( 1, 1, 0, 0 );
+
+        t.u.on_rx_complete_irq( 0 );
+        check_cursors( 1, 1, 1, 0 );
+
         t.u.tick();
-        CHECK( t.u._trnxs.deliver == 0 );
-        CHECK( t.u._trnxs.enqueue == 1 );
-        CHECK( t.u._trnxs.rx <= 1 );
-        CHECK( t.u._trnxs.tx <= 1 );
-
-        // Run once: dispatch_tx called by tick() logic if not active.
-        // But dispatch_tx calls _handle.transmit which is async in mock.
-        // The mock sets tx_active=true synchronously.
-        t.ctx.core.run_once();
-
-        // Mock transmit starts. dispatch_tx called.
-        // dispatch_tx does NOT increment mid2. mid2 is incremented in on_tx_complete_irq.
-        // Note: the background TX thread fires on_tx_complete_irq almost immediately
-        // (only ~0-41 nops of delay), so mid2 may already be 1 by this point.
-        CHECK( t.u._trnxs.tx <= 1 );
-
-        // Wait for TX to complete
-        // "slow" means slow RX (1M-nop delay on receive), not slow TX.
-        // TX job: delay() (~0-41 nops) then do_reply() which fires on_tx_irq.
-        // on_tx_complete_irq clears tx_active then signals dispatch_rx.
-        t.run_until(
-            [&] {
-                    return t.u._trnxs.tx == 1;
-            },
-            100ms );
-
-        // TX Completed. on_tx_complete_irq increments tx and calls dispatch_rx.
-        CHECK( t.u._trnxs.tx == 1 );
-
-        // RX should be scheduled now.
-        // dispatch_rx calls _handle.receive which sets rx_active=true.
-        // RX is "slow", so it won't complete immediately.
-
-        // Wait for RX complete
-        t.run_until(
-            [&] {
-                    return t.u._trnxs.rx == 1;
-            },
-            200ms );
-
-        CHECK( t.u._trnxs.rx == 1 );
-
-        // Now tick() again to process the completion (rx -> deliver)
-        t.u.tick();
-
-        CHECK( t.u._trnxs.deliver == 1 );
-        CHECK( t.u._trnxs.rx == 1 );
-        CHECK( t.u._trnxs.tx == 1 );
-        CHECK( t.u._trnxs.enqueue == 1 );
+        check_cursors( 1, 1, 1, 1 );
 }
 
 TEST_CASE( "Test_Transaction_Busy_Transmit" )
@@ -785,39 +845,29 @@ TEST_CASE( "Test_Transaction_Busy_Transmit" )
         std::string       req = "echo:valid";
         std::memcpy( buffer, req.data(), req.size() );
 
-        // Manually set peripheral to busy
-        t.u._handle.tx_active = true;
-
         auto op = t.u.transact( buffer, req.size() ).connect( _dummy_receiver{} );
         op.start();
 
-        // Tick to move into buffer
-        t.u.tick();
-        t.ctx.core.run_once();
+        {
+                std::lock_guard irq_off{ t.u._handle.cpu_mtx };
 
-        // Should be in buffer
-        CHECK( t.u._trnxs.enqueue == 1 );
-        CHECK( t.u._trnxs.tx == 0 );
+                // The peripheral is busy with a transmission of its own.
+                t.u._handle.tx_active = true;
+                t.u.tick();
+                CHECK( t.u._trnxs.enqueue == 1 );
+                CHECK( t.u._handle.jobs == 0 );
 
-        // Now we simulate TX completion of the "previous" (manual blocking) operation.
-        t.u._handle.tx_active = false;
+                t.u._handle.tx_active = false;
+                t.u.tick();
+                CHECK( t.u._handle.tx_active );
+                CHECK( t.u._handle.jobs == 1 );
+                CHECK( t.u._trnxs.tx == 0 );
+        }
 
-        // Next tick should dispatch
-        t.u.tick();
-        t.ctx.core.run_once();
-
-        // Verify it started (we can't easily verify transmit() was called without side effects,
-        // but checking mid2 won't help immediately as mid2 incs on IRQ).
-        // Check if tx_active becomes true (mock sets it true in transmit).
-        CHECK( t.u._handle.tx_active.load() );
-
-        // Wait for the full round-trip: TX IRQ → RX job writes buffer → RX IRQ → tick delivers
-        // result. Waiting for just !tx_active is too early: at that point the RX job is still
-        // pending with a pointer into the local 'buffer'. We must wait until tick() has advanced
-        // 'first', meaning set_value/set_error has been called and the buffer is no longer live.
         t.run_until( [&] {
-                return t.u._trnxs.deliver >= 1;
+                return t.u._trnxs.deliver == 1;
         } );
+        CHECK( t.u._trnxs.deliver == 1 );
 }
 
 TEST_CASE( "Test_Transaction_Errors_Comprehensive" )
@@ -900,14 +950,12 @@ TEST_CASE( "Test_UART_SPSC_Pipeline" )
         }
 
         // Run until all completed
-        t.run_until(
-            [&] {
-                    int total = 0;
-                    for ( auto const& ctx : contexts )
-                            total += ctx->completed;
-                    return total == count;
-            },
-            5s );
+        t.run_until( [&] {
+                int total = 0;
+                for ( auto const& ctx : contexts )
+                        total += ctx->completed;
+                return total == count;
+        } );
 
         int total_completed = 0;
         for ( auto const& ctx : contexts )
@@ -998,15 +1046,15 @@ TEST_CASE( "Test_Transaction_Destruction_With_Pending" )
         CHECK( value_b == 0 );
 }
 
-TEST_CASE( "Test_Transaction_FlowControl" * doctest::skip() )
+TEST_CASE( "Test_Transaction_FlowControl" )
 {
         uart_test_context   t;
         inplace_stop_source stop_src;
 
-        std::string req = "slow:1000000";  // Slow enough to fill buffer
+        std::string req = "echo:x";
 
         // Each transaction needs its own buffer: the RX mock writes the reply
-        // ("valid_resp") back into rx_buff, which points to the TX buffer.
+        // back into rx_buff, which points to the TX buffer.
         // If all ops shared one buffer, the first RX reply would corrupt the
         // command string for all subsequent transactions.
         std::array< std::array< uint8_t, 42 >, 5 > buffers{};
@@ -1036,33 +1084,28 @@ TEST_CASE( "Test_Transaction_FlowControl" * doctest::skip() )
                 ops.back().start();
         }
 
-        // First tick should fill the buffer (4 items)
-        t.u.tick();
-        t.ctx.core.run_once();
+        {
+                std::lock_guard irq_off{ t.u._handle.cpu_mtx };
 
-        // Verify state is as expected
-        CHECK( t.u._trnxs.full() );
-        // The 5th one is still in _source logic (pending)
+                // Fills the buffer, the 5th transaction stays in the source.
+                t.u.tick();
+                CHECK( t.u._trnxs.full() );
 
-        // Now request stop.
-        // 4 transactions are in-flight (Active) -> Should ignore stop.
-        // 1 transaction is pending -> Should accept stop.
-        stop_src.request_stop();
+                stop_src.request_stop();
+                t.u.tick();
+                for ( auto& s : state ) {
+                        CHECK_FALSE( s.value );
+                        CHECK_FALSE( s.stopped );
+                }
+        }
 
-        // Tick again to process cancellation of pending
-        t.u.tick();
-        t.ctx.core.run_once();
-
-        // Wait for completion of active ones
-        t.run_until(
-            [&] {
-                    int completed = 0;
-                    for ( auto& s : state )
-                            if ( s.value )
-                                    completed++;
-                    return completed >= 4;
-            },
-            200ms );
+        // The four in the buffer ignore the stop, the 5th sees it once it leaves the source.
+        t.run_until( [&] {
+                int completed = 0;
+                for ( auto& s : state )
+                        completed += s.value + s.stopped;
+                return completed == 5;
+        } );
 
         int stopped = 0;
         int valued  = 0;
@@ -1075,6 +1118,7 @@ TEST_CASE( "Test_Transaction_FlowControl" * doctest::skip() )
 
         CHECK( stopped == 1 );
         CHECK( valued == 4 );
+        CHECK( state[4].stopped == 1 );
 }
 
 TEST_CASE( "Test_UART_Error_Overrun" )
@@ -1092,11 +1136,9 @@ TEST_CASE( "Test_UART_Error_Overrun" )
                               .error_count = &error_count, .error_value = &result_error } );
         op.start();
 
-        t.run_until(
-            [&] {
-                    return error_count > 0;
-            },
-            1s );
+        t.run_until( [&] {
+                return error_count > 0;
+        } );
 
         CHECK( error_count == 1 );
         CHECK( result_error == uart_error::overrun );
@@ -1117,11 +1159,9 @@ TEST_CASE( "Test_UART_Error_Framing" )
                               .error_count = &error_count, .error_value = &result_error } );
         op.start();
 
-        t.run_until(
-            [&] {
-                    return error_count > 0;
-            },
-            1s );
+        t.run_until( [&] {
+                return error_count > 0;
+        } );
 
         CHECK( error_count == 1 );
         CHECK( result_error == uart_error::framing );
@@ -1142,11 +1182,9 @@ TEST_CASE( "Test_UART_Error_Parity" )
                               .error_count = &error_count, .error_value = &result_error } );
         op.start();
 
-        t.run_until(
-            [&] {
-                    return error_count > 0;
-            },
-            1s );
+        t.run_until( [&] {
+                return error_count > 0;
+        } );
 
         CHECK( error_count == 1 );
         CHECK( result_error == uart_error::parity );
@@ -1167,11 +1205,9 @@ TEST_CASE( "Test_UART_Error_Timeout" )
                               .error_count = &error_count, .error_value = &result_error } );
         op.start();
 
-        t.run_until(
-            [&] {
-                    return error_count > 0;
-            },
-            1s );
+        t.run_until( [&] {
+                return error_count > 0;
+        } );
 
         CHECK( error_count == 1 );
         CHECK( result_error == uart_error::timeout );
@@ -1192,11 +1228,9 @@ TEST_CASE( "Test_UART_Error_NACK" )
                               .error_count = &error_count, .error_value = &result_error } );
         op.start();
 
-        t.run_until(
-            [&] {
-                    return error_count > 0;
-            },
-            1s );
+        t.run_until( [&] {
+                return error_count > 0;
+        } );
 
         CHECK( error_count == 1 );
         CHECK( result_error == uart_error::nack );
@@ -1235,14 +1269,12 @@ TEST_CASE( "Test_UART_Concurrency_Stress" )
         // Run until all completed.
         // During this time, uart_peripheral background threads are firing IRQs,
         // while we are ticking the main loop here.
-        t.run_until(
-            [&] {
-                    int total = 0;
-                    for ( auto const& ctx : contexts )
-                            total += ctx->completed;
-                    return total == count;
-            },
-            10s );
+        t.run_until( [&] {
+                int total = 0;
+                for ( auto const& ctx : contexts )
+                        total += ctx->completed;
+                return total == count;
+        } );
 
         int total_completed = 0;
         for ( auto const& ctx : contexts )
@@ -1408,36 +1440,15 @@ TEST_CASE( "Test_Transaction_Stop_Requeue" )
 
 TEST_CASE( "transaction" )
 {
-        uart     u;
-        nd_mem   mem;
-        task_ctx ctx{ mem };
-        bool     done = false;
+        uart_test_context t;
+        bool              done = false;
 
-        auto h1 = multiple_exchanges( ctx, u, 100, done ).connect( _dummy_receiver{} );
+        auto h1 = multiple_exchanges( t.ctx, t.u, 100, done ).connect( _dummy_receiver{} );
         h1.start();
 
-        // We need to run enough times for threads to complete and callbacks to fire
-        // tick() processes pending transactions
-
-        // Initial run to start coroutine and schedule transaction
-        ctx.core.run_once();
-
-        // Now tick uart repeatedly to process simple exchange
-        // This time, we need to run for much longer, potentially
-        auto start = std::chrono::steady_clock::now();
-        while ( !done ) {
-                u.tick();
-
-                // Run ecor loop to process completions
-                ctx.core.run_once();
-
-                if ( std::chrono::steady_clock::now() - start > 10s )
-                        break;
-
-                std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
-        }
-        // sleep a bit to flush any pending logs if any
-        std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
+        t.run_until( [&] {
+                return done;
+        } );
 
         CHECK( done );
 }

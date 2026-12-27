@@ -7754,12 +7754,14 @@ struct pipeline_buffer
 
         [[nodiscard]] bool full() const noexcept
         {
-                return ( enqueue - deliver ) == N;
+                return static_cast< uint16_t >( enqueue - deliver ) == N;
         }
 
         void push( T val ) noexcept
         {
-                _data[enqueue++ % N] = val;
+                // An interrupt may read the element as soon as `enqueue` covers it.
+                _data[enqueue % N] = val;
+                enqueue++;
         }
 
         [[nodiscard]] bool empty() const noexcept
