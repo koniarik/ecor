@@ -1366,7 +1366,8 @@ void run()
 ### Stopping
 
 `stop()` signals the holder to exit after the current task completes. It returns a sender that
-fires once the loop has exited — safe to `co_await` from another task:
+fires once the loop has exited, also when it is started after that — safe to `co_await` from
+several tasks:
 
 ```cpp
 ecor::ll_source<ecor::unit, ecor::set_value_t()> shutdown_src;

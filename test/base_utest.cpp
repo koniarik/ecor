@@ -14995,6 +14995,132 @@ TEST_CASE( "task_holder - basic operations" )
         }
 }
 
+TEST_CASE( "task_holder - a stop() sender started after the holder stopped completes" )
+{
+        nd_mem      mem;
+        task_ctx    ctx{ mem };
+        task_holder h{ ctx, &th_stop_aware_task };
+        h.start();
+        ctx.core.run_n( 4 );
+
+        bool first = false, late = false, again = false;
+        auto late_op  = h.stop().connect( th_done_recv{ &late } );
+        auto first_op = h.stop().connect( th_done_recv{ &first } );
+        first_op.start();
+        ctx.core.run_n( 4 );
+        CHECK( first );
+        CHECK( !late );
+
+        late_op.start();
+        ctx.core.run_n( 4 );
+        CHECK( late );
+
+        auto again_op = h.stop().connect( th_done_recv{ &again } );
+        again_op.start();
+        ctx.core.run_n( 4 );
+        CHECK( again );
+        CHECK( !ctx.core.run_once() );
+        CHECK( mem.live == 0 );
+}
+
+TEST_CASE( "task_holder - stop() completes on a holder that was never started" )
+{
+        nd_mem      mem;
+        task_ctx    ctx{ mem };
+        bool        called = false, done = false;
+        task_holder h{ ctx, [&]( task_ctx& c ) {
+                              return th_flag_task( c, called );
+                      } };
+
+        auto op = h.stop().connect( th_done_recv{ &done } );
+        op.start();
+        ctx.core.run_n( 4 );
+        CHECK( done );
+        CHECK( !called );
+}
+
+TEST_CASE( "task_holder - a stop() sender started while the task still runs waits for it" )
+{
+        nd_mem                           mem;
+        task_ctx                         ctx{ mem };
+        ll_source< unit, set_value_t() > trig;
+        int                              count = 0;
+        bool                             done  = false;
+        task_holder                      h{ ctx, [&]( task_ctx& c ) {
+                              return th_count_task( c, trig, count );
+                                           } };
+        h.start();
+        ctx.core.run_n( 4 );
+
+        auto op = h.stop().connect( th_done_recv{ &done } );
+        op.start();
+        ctx.core.run_n( 4 );
+        CHECK( !done );
+        CHECK( !trig.empty() );
+
+        broadcast( trig, []( auto& e ) {
+                e.set_value();
+        } );
+        ctx.core.run_n( 4 );
+        CHECK( done );
+        CHECK( count == 1 );
+}
+
+TEST_CASE( "task_holder - a stop() sender started by the factory waits for the task it makes" )
+{
+        nd_mem                           mem;
+        task_ctx                         ctx{ mem };
+        ll_source< unit, set_value_t() > trig;
+        std::vector< std::string >       log;
+        op_slot                          slot;
+        int                              count = 0;
+
+        std::function< void() > stop;
+        task_holder             h{ ctx, [&]( task_ctx& c ) {
+                              stop();
+                              return th_count_task( c, trig, count );
+                                  } };
+        stop = [&] {
+                slot.emplace_from( [&] {
+                            return h.stop().connect( self_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+        };
+        h.start();
+        ctx.core.run_n( 8 );
+        CHECK( log.empty() );
+        CHECK( !trig.empty() );
+
+        broadcast( trig, []( auto& e ) {
+                e.set_value();
+        } );
+        ctx.core.run_n( 4 );
+        CHECK( count == 1 );
+        CHECK( log == std::vector< std::string >{ "value" } );
+        CHECK( slot.untouched() );
+}
+
+TEST_CASE( "task_holder - a receiver of stop() may destroy the operation state" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        std::vector< std::string > log;
+        task_holder                h{ ctx, &th_stop_aware_task };
+        h.start();
+        ctx.core.run_n( 4 );
+
+        for ( int i = 0; i < 2; ++i ) {
+                op_slot slot;
+                slot.emplace_from( [&] {
+                            return h.stop().connect( self_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                ctx.core.run_n( 4 );
+                CHECK( slot.untouched() );
+        }
+        CHECK( log == std::vector< std::string >{ "value", "value" } );
+}
+
 namespace
 {
         /// A factory with state of its own. Each call reports its ordinal through `made`, so a
@@ -16467,6 +16593,127 @@ TEST_CASE( "async_arena - async_destroy() completes after all objects destroyed"
         ctx.core.run_once();  // finish_cleanup for B, alive list empty → fires done
 
         CHECK( done );
+}
+
+TEST_CASE( "async_arena - an async_destroy() sender started after the shutdown completes" )
+{
+        using namespace async_arena_test;
+
+        nd_mem                          mem;
+        task_ctx                        ctx{ mem };
+        async_arena< task_ctx, nd_mem > arena( ctx, mem );
+
+        bool first = false, late = false, again = false;
+        auto late_op  = arena.async_destroy().connect( _done_receiver{ &late } );
+        auto first_op = arena.async_destroy().connect( _done_receiver{ &first } );
+        first_op.start();
+        ctx.core.run_n( 4 );
+        CHECK( first );
+        CHECK( !late );
+
+        late_op.start();
+        ctx.core.run_n( 4 );
+        CHECK( late );
+
+        auto again_op = arena.async_destroy().connect( _done_receiver{ &again } );
+        again_op.start();
+        ctx.core.run_n( 4 );
+        CHECK( again );
+        CHECK( !ctx.core.run_once() );
+}
+
+namespace
+{
+        /// Counts how often its cleanup is asked for.
+        struct counted_cleanup
+        {
+                int&                              cleanups;
+                ll_source< unit, set_value_t() >& src;
+
+                auto async_destroy()
+                {
+                        ++cleanups;
+                        return src.schedule();
+                }
+        };
+}  // namespace
+
+TEST_CASE( "async_arena - an async_destroy() sender started during a cleanup waits for it" )
+{
+        nd_mem                           mem;
+        task_ctx                         ctx{ mem };
+        ll_source< unit, set_value_t() > src;
+        int                              cleanups = 0;
+        async_arena< task_ctx, nd_mem >  arena( ctx, mem );
+
+        arena.make< counted_cleanup >( cleanups, src ).reset();
+        ctx.core.run_n( 4 );
+        CHECK( cleanups == 1 );
+
+        bool done = false;
+        auto op   = arena.async_destroy().connect( async_arena_test::_done_receiver{ &done } );
+        op.start();
+        ctx.core.run_n( 4 );
+        CHECK( !done );
+        CHECK( cleanups == 1 );
+
+        broadcast( src, []( auto& e ) {
+                e.set_value();
+        } );
+        ctx.core.run_n( 4 );
+        CHECK( done );
+        CHECK( cleanups == 1 );
+        CHECK( mem.live == 0 );
+}
+
+namespace
+{
+        /// Object cleaned up by stopping a holder that never ran.
+        struct idle_holder_owner
+        {
+                task_holder< task_default_cfg, task_ctx, task< void > ( * )( task_ctx& ) > holder;
+
+                explicit idle_holder_owner( task_ctx& ctx )
+                  : holder( ctx, &th_stop_aware_task )
+                {
+                }
+
+                auto async_destroy()
+                {
+                        return holder.stop();
+                }
+        };
+}  // namespace
+
+TEST_CASE( "async_arena - a cleanup may stop a holder that was never started" )
+{
+        nd_mem                          mem;
+        task_ctx                        ctx{ mem };
+        async_arena< task_ctx, nd_mem > arena( ctx, mem );
+
+        arena.make< idle_holder_owner >( ctx ).reset();
+        ctx.core.run_n( 8 );
+        CHECK( mem.live == 0 );
+}
+
+TEST_CASE( "async_arena - a receiver of async_destroy() may destroy the operation state" )
+{
+        nd_mem                          mem;
+        task_ctx                        ctx{ mem };
+        std::vector< std::string >      log;
+        async_arena< task_ctx, nd_mem > arena( ctx, mem );
+
+        for ( int i = 0; i < 2; ++i ) {
+                op_slot slot;
+                slot.emplace_from( [&] {
+                            return arena.async_destroy().connect(
+                                self_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                ctx.core.run_n( 4 );
+                CHECK( slot.untouched() );
+        }
+        CHECK( log == std::vector< std::string >{ "value", "value" } );
 }
 
 TEST_CASE( "async_arena - task_holder lifecycle, freed after last ptr dropped" )

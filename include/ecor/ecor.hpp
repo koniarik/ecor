@@ -6990,6 +6990,52 @@ inline constexpr struct stopped_as_optional_t : sender_adaptor_closure< stopped_
 
 /// -------------------------------------------------------------------------------
 
+template < typename R, typename Owner >
+struct _exit_op
+{
+        using operation_state_concept = operation_state_t;
+
+        _exit_op( Owner& owner, R receiver ) noexcept( std::is_nothrow_move_constructible_v< R > )
+          : _owner( owner )
+          , _op( owner._done_src.schedule().connect( std::move( receiver ) ) )
+        {
+        }
+
+        void start() noexcept
+        {
+                _op.start();
+                _owner._wake_idle();
+        }
+
+private:
+        Owner&                                               _owner;
+        connect_type< _ll_sender< unit, set_value_t() >, R > _op;
+};
+
+/// Completes with `set_value()` once `Owner` has shut down, also when started after that.
+/// `Owner` completes the entries of its `_done_src` whenever it runs while shut down;
+/// `_wake_idle()` schedules it unless it is busy, in which case it runs again by itself.
+///
+/// Precondition: `Owner` exists until the operation is started.
+template < typename Owner >
+struct _exit_sender
+{
+        using sender_concept        = sender_t;
+        using completion_signatures = ecor::completion_signatures< set_value_t() >;
+
+        template < receiver R >
+        _exit_op< R, Owner > connect( R receiver ) const
+            noexcept( std::is_nothrow_move_constructible_v< R > )
+        {
+                static_assert(
+                    _receiver_for_impl< R, completion_signatures >::value,
+                    "Receiver does not satisfy the requirements for the sender's completion signatures" );
+                return { *_owner, std::move( receiver ) };
+        }
+
+        Owner* _owner;
+};
+
 /// Implementation base for `task_holder`. Templated only on `CFG`, so the restart loop, its
 /// resume thunk, the stop logic and the running operation state are instantiated once per
 /// configuration, regardless of how many different factory or context types are in use; a
@@ -7025,15 +7071,24 @@ struct _task_holder_base : _reschedulable, private _stop_source_env< true >
         }
 
         /// Signal the running task to stop and return a sender that completes with
-        /// `set_value_t()` once the loop exits.
-        _ll_sender< unit, set_value_t() > stop()
+        /// `set_value_t()` once the loop exits, or at the next tick when none is running.
+        _exit_sender< _task_holder_base > stop()
         {
                 _stop_src.request_stop();
-                return _done_src.schedule();
+                return { this };
         }
 
 private:
         friend schedulable;
+
+        template < typename R, typename Owner >
+        friend struct _exit_op;
+
+        void _wake_idle() noexcept
+        {
+                if ( !_op )
+                        _reschedule();
+        }
 
         /// One step of the restart loop.
         void _resume()
@@ -7044,8 +7099,13 @@ private:
                                 e.set_value();
                         } );
                 } else {
-                        _op.emplace( _make( *this ).connect( _recv{ this } ) );
-                        _op->start();
+                        _op.emplace( [&] {
+                                return _make( *this ).connect( _recv{ this } );
+                        } );
+                        // A `stop()` sender that the factory started has scheduled the holder, and
+                        // that step would destroy the task.
+                        zll::detach( static_cast< schedulable& >( *this ) );
+                        _op->value.start();
                 }
         }
 
@@ -7080,9 +7140,9 @@ private:
 
         using _op_t = connect_type< _task_t, _recv >;
 
-        _make_fn                         _make;
-        ll_source< unit, set_value_t() > _done_src;
-        _manual_slot< _op_t >            _op;
+        _make_fn                               _make;
+        ll_source< unit, set_value_t() >       _done_src;
+        std::optional< _call_result< _op_t > > _op;
 };
 
 /// Owns a `task<void, CFG>` that restarts automatically, it is provided with a factory to create
@@ -7282,6 +7342,12 @@ struct _async_arena_core_base : _reschedulable
                                 e.set_value();
                         } );
                 }
+        }
+
+        void _wake_idle() noexcept
+        {
+                if ( !_active )
+                        _reschedule();
         }
 
         zll::ll_list< _async_arena_cb_base > _alive_list;
@@ -7648,14 +7714,12 @@ struct async_arena
         }
 
         /// Signal that no new objects will be created and return a sender that completes with
-        /// `set_value_t()` when all pending async destructions have finished.
-        _ll_sender< unit, set_value_t() > async_destroy() noexcept
+        /// `set_value_t()` when all pending async destructions have finished, however late it is
+        /// started.
+        _exit_sender< _async_arena_core_base > async_destroy() noexcept
         {
                 _core._stopped = true;
-                if ( _core._alive_list.empty() && _core._destroy_queue.empty() &&
-                     zll::detached( static_cast< schedulable& >( _core ) ) && !_core._active )
-                        _core._reschedule();
-                return _core._done_src.schedule();
+                return { &_core };
         }
 
 private:
@@ -9893,14 +9957,20 @@ struct _pump_stop_base;
 template < typename Pump >
 struct _pump_stop_base< Pump, true >
 {
-        /// Stop draining and return a sender that completes once the pump is idle. A running
+        /// Stop draining and return a sender that completes once the pump is idle, however late it
+        /// is started. A running
         /// handler is asked to stop through its stop token; events left in the queue stay
         /// there.
-        _ll_sender< unit, set_value_t() > stop()
+        _exit_sender< _pump_stop_base > stop()
         {
                 static_cast< Pump& >( *this )._stop_src.request_stop();
                 static_cast< Pump& >( *this )._unpark();
-                return _done_src.schedule();
+                return { this };
+        }
+
+        void _wake_idle() noexcept
+        {
+                static_cast< Pump& >( *this )._unpark();
         }
 
         /// True once the pump should take no further events, either because it was stopped or
@@ -10375,12 +10445,12 @@ private:
         /// Leave the queue's waiter list and come back through the scheduler, so a stop is
         /// noticed even when nothing else would wake the pump.
         ///
-        /// Does nothing while a handler is running: that handler owns the operation state
-        /// `resume()` would destroy, and it reports back through `_handler_recv` when it
-        /// finishes. Stopping asks a handler to stop through its token; it never cuts one off.
+        /// Does nothing while the pump has an event: it is then scheduled already, or it makes or
+        /// runs the handler, whose operation state the next `_resume()` destroys. Stopping asks a
+        /// handler to stop through its token.
         void _unpark() noexcept
         {
-                if ( _op )
+                if ( !idle() )
                         return;
                 zll::detach( static_cast< _queue_link& >( *this ) );
                 _reschedule();

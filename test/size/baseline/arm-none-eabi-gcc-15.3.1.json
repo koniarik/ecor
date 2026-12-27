@@ -180,43 +180,43 @@
    0
   ],
   "arena/arenas=1,mems=1,objs=1": [
-   914,
+   902,
    0
   ],
   "arena/arenas=1,mems=1,objs=4": [
-   1680,
+   1668,
    0
   ],
   "arena/arenas=2,mems=1,objs=1": [
-   1296,
+   1286,
    0
   ],
   "arena/arenas=2,mems=1,objs=4": [
-   2802,
+   2788,
    0
   ],
   "arena/arenas=2,mems=n,objs=1": [
-   1552,
+   1522,
    0
   ],
   "arena/arenas=2,mems=n,objs=4": [
-   3040,
+   3006,
    0
   ],
   "arena/arenas=4,mems=1,objs=1": [
-   1930,
+   1932,
    0
   ],
   "arena/arenas=4,mems=1,objs=4": [
-   4914,
+   4916,
    0
   ],
   "arena/arenas=4,mems=n,objs=1": [
-   2520,
+   2450,
    0
   ],
   "arena/arenas=4,mems=n,objs=4": [
-   5502,
+   5440,
    0
   ],
   "awaited/kind=child,rows=full,n=1,distinct=0": [
@@ -876,259 +876,259 @@
    0
   ],
   "holder/holders=1,factory=capture,bodies=1,stop=0": [
-   1032,
+   994,
    0
   ],
   "holder/holders=1,factory=capture,bodies=1,stop=1": [
-   1126,
+   1104,
    0
   ],
   "holder/holders=1,factory=fnptr,bodies=1,stop=0": [
-   1038,
+   1000,
    0
   ],
   "holder/holders=1,factory=fnptr,bodies=1,stop=1": [
-   1132,
+   1110,
    0
   ],
   "holder/holders=1,factory=functor,bodies=1,stop=0": [
-   1024,
+   986,
    0
   ],
   "holder/holders=1,factory=functor,bodies=1,stop=1": [
-   1118,
+   1096,
    0
   ],
   "holder/holders=1,factory=lambda,bodies=1,stop=0": [
-   1016,
+   978,
    0
   ],
   "holder/holders=1,factory=lambda,bodies=1,stop=1": [
-   1110,
+   1088,
    0
   ],
   "holder/holders=10,factory=capture,bodies=1,stop=0": [
-   1606,
+   1568,
    0
   ],
   "holder/holders=10,factory=capture,bodies=1,stop=1": [
-   2006,
+   2044,
    0
   ],
   "holder/holders=10,factory=capture,bodies=n,stop=0": [
-   4104,
+   4066,
    0
   ],
   "holder/holders=10,factory=capture,bodies=n,stop=1": [
-   4502,
+   4540,
    0
   ],
   "holder/holders=10,factory=fnptr,bodies=1,stop=0": [
-   1336,
+   1298,
    0
   ],
   "holder/holders=10,factory=fnptr,bodies=1,stop=1": [
-   1740,
+   1770,
    0
   ],
   "holder/holders=10,factory=fnptr,bodies=n,stop=0": [
-   3956,
+   3918,
    0
   ],
   "holder/holders=10,factory=fnptr,bodies=n,stop=1": [
-   4358,
+   4408,
    0
   ],
   "holder/holders=10,factory=functor,bodies=1,stop=0": [
-   1342,
+   1304,
    0
   ],
   "holder/holders=10,factory=functor,bodies=1,stop=1": [
-   1746,
+   1792,
    0
   ],
   "holder/holders=10,factory=lambda,bodies=1,stop=0": [
-   1474,
+   1436,
    0
   ],
   "holder/holders=10,factory=lambda,bodies=1,stop=1": [
-   1878,
+   1920,
    0
   ],
   "holder/holders=10,factory=lambda,bodies=n,stop=0": [
-   3938,
+   3900,
    0
   ],
   "holder/holders=10,factory=lambda,bodies=n,stop=1": [
-   4340,
+   4382,
    0
   ],
   "holder/holders=100,factory=capture,bodies=1,stop=0": [
-   7850,
+   7812,
    0
   ],
   "holder/holders=100,factory=capture,bodies=1,stop=1": [
-   11782,
+   13104,
    0
   ],
   "holder/holders=100,factory=capture,bodies=n,stop=0": [
-   35188,
+   35150,
    0
   ],
   "holder/holders=100,factory=capture,bodies=n,stop=1": [
-   39118,
+   40440,
    0
   ],
   "holder/holders=100,factory=fnptr,bodies=1,stop=0": [
-   4660,
+   4622,
    0
   ],
   "holder/holders=100,factory=fnptr,bodies=1,stop=1": [
-   8724,
+   9814,
    0
   ],
   "holder/holders=100,factory=fnptr,bodies=n,stop=0": [
-   33008,
+   32970,
    0
   ],
   "holder/holders=100,factory=fnptr,bodies=n,stop=1": [
-   36890,
+   38168,
    0
   ],
   "holder/holders=100,factory=functor,bodies=1,stop=0": [
-   3760,
+   3722,
    0
   ],
   "holder/holders=100,factory=functor,bodies=1,stop=1": [
-   7934,
+   8564,
    0
   ],
   "holder/holders=100,factory=lambda,bodies=1,stop=0": [
-   6346,
+   6308,
    0
   ],
   "holder/holders=100,factory=lambda,bodies=1,stop=1": [
-   9970,
+   11052,
    0
   ],
   "holder/holders=100,factory=lambda,bodies=n,stop=0": [
-   33110,
+   33072,
    0
   ],
   "holder/holders=100,factory=lambda,bodies=n,stop=1": [
-   36732,
+   37814,
    0
   ],
   "holder/holders=2,factory=capture,bodies=1,stop=0": [
-   1138,
-   0
-  ],
-  "holder/holders=2,factory=capture,bodies=1,stop=1": [
-   1278,
-   0
-  ],
-  "holder/holders=2,factory=capture,bodies=n,stop=0": [
-   1428,
-   0
-  ],
-  "holder/holders=2,factory=capture,bodies=n,stop=1": [
-   1566,
-   0
-  ],
-  "holder/holders=2,factory=fnptr,bodies=1,stop=0": [
    1100,
    0
   ],
+  "holder/holders=2,factory=capture,bodies=1,stop=1": [
+   1280,
+   0
+  ],
+  "holder/holders=2,factory=capture,bodies=n,stop=0": [
+   1390,
+   0
+  ],
+  "holder/holders=2,factory=capture,bodies=n,stop=1": [
+   1568,
+   0
+  ],
+  "holder/holders=2,factory=fnptr,bodies=1,stop=0": [
+   1062,
+   0
+  ],
   "holder/holders=2,factory=fnptr,bodies=1,stop=1": [
-   1240,
+   1246,
    0
   ],
   "holder/holders=2,factory=fnptr,bodies=n,stop=0": [
-   1414,
+   1376,
    0
   ],
   "holder/holders=2,factory=fnptr,bodies=n,stop=1": [
-   1552,
+   1554,
    0
   ],
   "holder/holders=2,factory=functor,bodies=1,stop=0": [
-   1090,
+   1052,
    0
   ],
   "holder/holders=2,factory=functor,bodies=1,stop=1": [
-   1230,
+   1232,
    0
   ],
   "holder/holders=2,factory=lambda,bodies=1,stop=0": [
-   1110,
+   1072,
    0
   ],
   "holder/holders=2,factory=lambda,bodies=1,stop=1": [
-   1250,
+   1252,
    0
   ],
   "holder/holders=2,factory=lambda,bodies=n,stop=0": [
-   1396,
+   1358,
    0
   ],
   "holder/holders=2,factory=lambda,bodies=n,stop=1": [
-   1534,
+   1536,
    0
   ],
   "holder/holders=4,factory=capture,bodies=1,stop=0": [
-   1250,
+   1212,
    0
   ],
   "holder/holders=4,factory=capture,bodies=1,stop=1": [
-   1446,
+   1472,
    0
   ],
   "holder/holders=4,factory=capture,bodies=n,stop=0": [
-   2128,
+   2090,
    0
   ],
   "holder/holders=4,factory=capture,bodies=n,stop=1": [
-   2322,
+   2348,
    0
   ],
   "holder/holders=4,factory=fnptr,bodies=1,stop=0": [
-   1156,
+   1118,
    0
   ],
   "holder/holders=4,factory=fnptr,bodies=1,stop=1": [
-   1356,
+   1374,
    0
   ],
   "holder/holders=4,factory=fnptr,bodies=n,stop=0": [
-   2082,
+   2044,
    0
   ],
   "holder/holders=4,factory=fnptr,bodies=n,stop=1": [
-   2280,
+   2298,
    0
   ],
   "holder/holders=4,factory=functor,bodies=1,stop=0": [
-   1150,
+   1112,
    0
   ],
   "holder/holders=4,factory=functor,bodies=1,stop=1": [
-   1346,
+   1364,
    0
   ],
   "holder/holders=4,factory=lambda,bodies=1,stop=0": [
-   1198,
+   1160,
    0
   ],
   "holder/holders=4,factory=lambda,bodies=1,stop=1": [
-   1398,
+   1416,
    0
   ],
   "holder/holders=4,factory=lambda,bodies=n,stop=0": [
-   2064,
+   2026,
    0
   ],
   "holder/holders=4,factory=lambda,bodies=n,stop=1": [
-   2262,
+   2280,
    0
   ],
   "or/kind=mixed,operands=1,at=recv": [
@@ -1332,51 +1332,51 @@
    0
   ],
   "program/coros=100,types=5,holders=10,queues=1,qtypes=4,ll=5,seq=2,lto=0": [
-   130768,
+   130776,
    49292
   ],
   "program/coros=100,types=5,holders=10,queues=1,qtypes=4,ll=5,seq=2,lto=0,cfg=owning": [
-   110596,
+   110564,
    49292
   ],
   "program/coros=100,types=5,holders=10,queues=1,qtypes=4,ll=5,seq=2,lto=1": [
-   124676,
+   124688,
    49292
   ],
   "program/coros=100,types=5,holders=10,queues=1,qtypes=4,ll=5,seq=2,lto=1,cfg=owning": [
-   103804,
+   103820,
    49292
   ],
   "program/coros=1000,types=20,holders=100,queues=5,qtypes=8,ll=50,seq=10,lto=0": [
-   1456216,
+   1456224,
    49828
   ],
   "program/coros=1000,types=20,holders=100,queues=5,qtypes=8,ll=50,seq=10,lto=0,cfg=owning": [
-   1232244,
+   1232212,
    49828
   ],
   "program/coros=1000,types=20,holders=100,queues=5,qtypes=8,ll=50,seq=10,lto=1": [
-   1396360,
+   1396372,
    49828
   ],
   "program/coros=1000,types=20,holders=100,queues=5,qtypes=8,ll=50,seq=10,lto=1,cfg=owning": [
-   1190884,
+   1190900,
    49828
   ],
   "program/coros=300,types=10,holders=30,queues=2,qtypes=6,ll=15,seq=5,lto=0": [
-   419172,
+   419180,
    49420
   ],
   "program/coros=300,types=10,holders=30,queues=2,qtypes=6,ll=15,seq=5,lto=0,cfg=owning": [
-   353212,
+   353180,
    49420
   ],
   "program/coros=300,types=10,holders=30,queues=2,qtypes=6,ll=15,seq=5,lto=1": [
-   404572,
+   404584,
    49420
   ],
   "program/coros=300,types=10,holders=30,queues=2,qtypes=6,ll=15,seq=5,lto=1,cfg=owning": [
-   339808,
+   339824,
    49420
   ],
   "pump/pumps=1,stoppable=0,handler=event_hooks,types=1,qcfg=default": [
@@ -1548,107 +1548,107 @@
    0
   ],
   "pump/pumps=1,stoppable=1,handler=event_hooks,types=4,qcfg=call": [
-   3124,
+   3152,
    0
   ],
   "pump/pumps=1,stoppable=1,handler=event_hooks,types=4,qcfg=closeable": [
-   2444,
+   2472,
    0
   ],
   "pump/pumps=1,stoppable=1,handler=event_hooks,types=4,qcfg=default": [
-   2278,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=event_hooks,types=4,qcfg=derived": [
-   1788,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=event_hooks,types=4,qcfg=parking": [
-   2428,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=hooks,types=4,qcfg=call": [
-   3008,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=hooks,types=4,qcfg=closeable": [
-   2346,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=hooks,types=4,qcfg=default": [
-   2180,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=hooks,types=4,qcfg=derived": [
-   1756,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=hooks,types=4,qcfg=parking": [
-   2330,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=imm,types=1,qcfg=default": [
-   930,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=imm,types=4,qcfg=call": [
-   1948,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=imm,types=4,qcfg=closeable": [
-   1266,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=imm,types=4,qcfg=default": [
-   1096,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=imm,types=4,qcfg=default,finish=1": [
-   1208,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=imm,types=4,qcfg=derived": [
-   1266,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=imm,types=4,qcfg=parking": [
-   1254,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=imm,types=8,qcfg=default": [
-   1248,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=task,types=1,qcfg=default": [
-   1392,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=task,types=4,qcfg=call": [
-   2980,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=task,types=4,qcfg=closeable": [
-   2318,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=task,types=4,qcfg=default": [
-   2152,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=task,types=4,qcfg=default,finish=1": [
-   2264,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=task,types=4,qcfg=derived": [
-   1728,
-   0
-  ],
-  "pump/pumps=1,stoppable=1,handler=task,types=4,qcfg=parking": [
    2302,
    0
   ],
+  "pump/pumps=1,stoppable=1,handler=event_hooks,types=4,qcfg=derived": [
+   1812,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=event_hooks,types=4,qcfg=parking": [
+   2452,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=hooks,types=4,qcfg=call": [
+   3036,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=hooks,types=4,qcfg=closeable": [
+   2374,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=hooks,types=4,qcfg=default": [
+   2204,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=hooks,types=4,qcfg=derived": [
+   1780,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=hooks,types=4,qcfg=parking": [
+   2354,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=imm,types=1,qcfg=default": [
+   954,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=imm,types=4,qcfg=call": [
+   1980,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=imm,types=4,qcfg=closeable": [
+   1290,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=imm,types=4,qcfg=default": [
+   1120,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=imm,types=4,qcfg=default,finish=1": [
+   1236,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=imm,types=4,qcfg=derived": [
+   1290,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=imm,types=4,qcfg=parking": [
+   1278,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=imm,types=8,qcfg=default": [
+   1272,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=task,types=1,qcfg=default": [
+   1420,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=task,types=4,qcfg=call": [
+   3008,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=task,types=4,qcfg=closeable": [
+   2346,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=task,types=4,qcfg=default": [
+   2176,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=task,types=4,qcfg=default,finish=1": [
+   2288,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=task,types=4,qcfg=derived": [
+   1752,
+   0
+  ],
+  "pump/pumps=1,stoppable=1,handler=task,types=4,qcfg=parking": [
+   2326,
+   0
+  ],
   "pump/pumps=1,stoppable=1,handler=task,types=8,qcfg=default": [
-   3128,
+   3152,
    0
   ],
   "pump/pumps=2,stoppable=0,handler=imm,types=4,qcfg=default": [
@@ -1660,11 +1660,11 @@
    0
   ],
   "pump/pumps=2,stoppable=1,handler=imm,types=4,qcfg=default": [
-   1624,
+   1672,
    0
   ],
   "pump/pumps=2,stoppable=1,handler=task,types=4,qcfg=default": [
-   3524,
+   3572,
    0
   ],
   "pump/pumps=4,stoppable=0,handler=imm,types=4,qcfg=default": [
@@ -1676,11 +1676,11 @@
    0
   ],
   "pump/pumps=4,stoppable=1,handler=imm,types=4,qcfg=default": [
-   2524,
+   2614,
    0
   ],
   "pump/pumps=4,stoppable=1,handler=task,types=4,qcfg=default": [
-   6024,
+   6114,
    0
   ],
   "pump/pumps=8,stoppable=0,handler=imm,types=4,qcfg=default": [
@@ -1716,19 +1716,19 @@
    0
   ],
   "pump/pumps=8,stoppable=1,handler=event_hooks,types=4,qcfg=default": [
-   12652,
+   12764,
    0
   ],
   "pump/pumps=8,stoppable=1,handler=hooks,types=4,qcfg=default": [
-   12012,
+   12124,
    0
   ],
   "pump/pumps=8,stoppable=1,handler=imm,types=4,qcfg=default": [
-   4380,
+   4558,
    0
   ],
   "pump/pumps=8,stoppable=1,handler=task,types=4,qcfg=default": [
-   11120,
+   11298,
    0
   ],
   "queue/pop=cancellable,push=cancellable,close=0,call=full,stop=0,types=4,queues=1,owning=0": [

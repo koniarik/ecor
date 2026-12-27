@@ -1947,6 +1947,112 @@ TEST_CASE( "event_pump - stop completes and leaves queued events alone" )
 }
 
 
+TEST_CASE( "event_pump - a stop() sender started after the pump stopped completes" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        q_t                        q{ mem };
+        std::vector< std::string > log, done;
+        rec_handler                h{ &log };
+
+        pump_t p{ ctx, q, h };
+        p.start();
+        ctx.core.run_n( 4 );
+
+        auto late  = p.stop().connect( sig_recv{ &done, "late" } );
+        auto first = p.stop().connect( sig_recv{ &done, "first" } );
+        first.start();
+        ctx.core.run_n( 4 );
+        CHECK( done == std::vector< std::string >{ "first:value" } );
+
+        late.start();
+        ctx.core.run_n( 4 );
+        CHECK( done == std::vector< std::string >{ "first:value", "late:value" } );
+
+        auto again = p.stop().connect( sig_recv{ &done, "again" } );
+        again.start();
+        ctx.core.run_n( 4 );
+        CHECK( done.size() == 3 );
+        CHECK( !ctx.core.run_once() );
+}
+
+namespace
+{
+        /// Calls `stop` before it makes the task, which waits for `gate`.
+        struct stopping_handler
+        {
+                std::function< void() >*          stop;
+                ll_source< unit, set_value_t() >* gate;
+                std::vector< std::string >*       log;
+        };
+
+        task< void > wait_at_gate( task_ctx& ctx, stopping_handler& h )
+        {
+                std::ignore = ctx;
+                co_await h.gate->schedule();
+                h.log->push_back( "handled" );
+        }
+
+        task< void > handle( task_ctx& ctx, stopping_handler& h, int& )
+        {
+                ( *h.stop )();
+                return wait_at_gate( ctx, h );
+        }
+}  // namespace
+
+TEST_CASE( "event_pump - stop() stops a parked pump also when its sender is never started" )
+{
+        nd_mem                     mem;
+        task_ctx                   ctx{ mem };
+        q_t                        q{ mem };
+        std::vector< std::string > log;
+        rec_handler                h{ &log };
+
+        pump_t p{ ctx, q, h };
+        p.start();
+        ctx.core.run_n( 4 );
+
+        std::ignore = p.stop();
+        CHECK( q.try_push( 7 ) );
+        ctx.core.run_n( 8 );
+        CHECK( log.empty() );
+        CHECK( q.size() == 1 );
+}
+
+TEST_CASE( "event_pump - stop() from inside handle() waits for the handler it makes" )
+{
+        using queue = async_queue< minimal_cfg, int >;
+
+        nd_mem                           mem;
+        task_ctx                         ctx{ mem };
+        queue                            q{ mem };
+        std::vector< std::string >       log;
+        ll_source< unit, set_value_t() > gate;
+        std::function< void() >          stop;
+        op_slot                          slot;
+
+        event_pump< pump_cfg, queue, stopping_handler > p{
+            ctx, q, stopping_handler{ &stop, &gate, &log } };
+        stop = [&] {
+                slot.emplace_from( [&] {
+                            return p.stop().connect( self_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+        };
+        p.start();
+        CHECK( q.try_push( 1 ) );
+        ctx.core.run_n( 8 );
+        CHECK( log.empty() );
+        CHECK( !gate.empty() );
+
+        broadcast( gate, []( auto& e ) {
+                e.set_value();
+        } );
+        ctx.core.run_n( 8 );
+        CHECK( log == std::vector< std::string >{ "handled", "value" } );
+        CHECK( slot.untouched() );
+}
+
 TEST_CASE( "async_queue - pop() lends a reference into the node, copying nothing" )
 {
         nd_mem                               mem;
