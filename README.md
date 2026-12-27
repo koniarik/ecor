@@ -1564,7 +1564,7 @@ When the last `async_ptr` is dropped, the arena:
 
 ### The `async_destroy` CPO
 
-Provide either a member function or an ADL free function:
+Provide either a member function or an ADL free function. The member wins where a type has both:
 
 ```cpp
 // Member:
@@ -1579,7 +1579,8 @@ ecor::ll_source<ecor::unit, ecor::set_value_t()> driver_src;
 auto async_destroy(ecor::task_ctx& ctx, driver& d) { return driver_src.schedule(); }
 ```
 
-The destroy sender can be a `task<void>` coroutine, a source's `schedule()`, or any other sender.
+Both can return any sender, but only the free function can be a coroutine; see
+[Writing a handler](#writing-a-handler).
 
 ### Graceful Shutdown
 
@@ -2170,7 +2171,8 @@ void run_forever(ecor::task_ctx& ctx, pump_queue& q, sensor_handler& h)
 
 ### Writing a handler
 
-`handle()` is a free function next to the handler, found by ADL, or a member of the handler:
+`handle()` is a free function next to the handler, found by ADL, or a member of the handler. The
+member wins where a handler has both:
 
 ```cpp
 struct led_handler { int blinks = 0; };
@@ -2213,7 +2215,8 @@ handler's sender fails or is cancelled, before it carries on with the next event
 the failure of a pushed event is ignored; a call's failure always reaches its caller.
 
 They are free functions or members, too, and can take the event, for all event types or for some.
-Declare the free ones together with the handler; the pump ignores one it sees too late:
+The pump prefers a hook that takes the event, and then a member over a free function. Declare the
+free ones together with the handler, since the pump can miss one declared later:
 
 ```cpp
 struct outgoing { uint8_t id; };

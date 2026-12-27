@@ -15670,7 +15670,7 @@ namespace async_arena_test
                 std::vector< int >&               log;
                 ll_source< unit, set_value_t() >& destroy_src;
 
-                auto async_destroy()
+                auto async_destroy( task_ctx& )
                 {
                         return destroy_src.schedule();
                 }
@@ -15753,7 +15753,7 @@ namespace async_arena_test
 
                 /// async_destroy: signal the holder to stop and return a sender that
                 /// completes once the task loop has fully exited.
-                auto async_destroy()
+                auto async_destroy( task_ctx& )
                 {
                         return holder.stop();
                 }
@@ -15788,6 +15788,46 @@ namespace async_arena_test
                 co_await suspend;
                 *obj.cleaned = true;
         }
+
+        /// Object whose member hands the context to a coroutine of its own.
+        struct member_cleaned_obj
+        {
+                bool* cleaned;
+
+                task< void > async_destroy( cleanup_ctx& ctx )
+                {
+                        return clean( ctx, *cleaned );
+                }
+
+        private:
+                static task< void > clean( cleanup_ctx&, bool& cleaned )
+                {
+                        co_await suspend;
+                        cleaned = true;
+                }
+        };
+
+        /// Has both forms of the cleanup, with a sender type each.
+        struct both_forms_obj
+        {
+                decltype( just() ) async_destroy( task_ctx& )
+                {
+                        return just();
+                }
+        };
+
+        [[maybe_unused]] decltype( just_stopped() ) async_destroy( task_ctx&, both_forms_obj& )
+        {
+                return just_stopped();
+        }
+
+        struct no_ctx_obj
+        {
+                decltype( just() ) async_destroy()
+                {
+                        return just();
+                }
+        };
 
         /// Refuses the next `fails` allocations made after `lets` others.
         struct refusing_mem : nd_mem
@@ -15855,7 +15895,7 @@ namespace async_arena_test
         {
                 std::vector< std::string >* log;
 
-                auto async_destroy()
+                auto async_destroy( task_ctx& )
                 {
                         log->push_back( "cleaned" );
                         return just();
@@ -15961,7 +16001,11 @@ TEST_CASE( "async_arena - a cleanup operation lives in the memory of the context
         CHECK( !ctx.core.run_once() );
 }
 
-TEST_CASE( "async_arena - a cleanup task lives in the memory of its own context" )
+TEST_CASE_TEMPLATE(
+    "async_arena - a cleanup task lives in the memory of its own context",
+    T,
+    async_arena_test::task_cleaned_obj,
+    async_arena_test::member_cleaned_obj )
 {
         using namespace async_arena_test;
 
@@ -15974,7 +16018,7 @@ TEST_CASE( "async_arena - a cleanup task lives in the memory of its own context"
 
         async_arena< cleanup_ctx, nd_mem > arena( cctx, obj_mem );
 
-        arena.make< task_cleaned_obj >( &cleaned ).reset();
+        arena.template make< T >( &cleaned ).reset();
         CHECK( ctx.core.run_once() );  // starts the cleanup
         CHECK( obj_mem.live == 1 );
         CHECK( cleanup_mem.live == 2 );  // operation and frame
@@ -15987,6 +16031,18 @@ TEST_CASE( "async_arena - a cleanup task lives in the memory of its own context"
         CHECK( ctx_mem.live == 0 );
         CHECK( cleanup_mem.live == 0 );
         CHECK( obj_mem.live == 0 );
+}
+
+TEST_CASE( "async_destroy - prefers the member, which takes the context" )
+{
+        using namespace async_arena_test;
+
+        static_assert( std::same_as<
+                       decltype( ecor::async_destroy(
+                           std::declval< task_ctx& >(), std::declval< both_forms_obj& >() ) ),
+                       decltype( just() ) > );
+        static_assert( !_has_member_async_destroy< task_ctx, no_ctx_obj > );
+        static_assert( !_has_adl_async_destroy< task_ctx, no_ctx_obj > );
 }
 
 TEST_CASE( "async_arena - objects that fill a ring are all cleaned up" )
@@ -16508,7 +16564,7 @@ TEST_CASE( "async_arena - reentrancy during cleanup" )
                 ll_source< unit, set_value_t() >&          destroy_src;
                 async_ptr< tracked_obj, task_ctx, nd_mem > other;
 
-                auto async_destroy()
+                auto async_destroy( task_ctx& )
                 {
                         return destroy_src.schedule();
                 }
@@ -16630,7 +16686,7 @@ namespace
                 int&                              cleanups;
                 ll_source< unit, set_value_t() >& src;
 
-                auto async_destroy()
+                auto async_destroy( task_ctx& )
                 {
                         ++cleanups;
                         return src.schedule();
@@ -16678,7 +16734,7 @@ namespace
                 {
                 }
 
-                auto async_destroy()
+                auto async_destroy( task_ctx& )
                 {
                         return holder.stop();
                 }

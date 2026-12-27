@@ -97,6 +97,22 @@ meaning, as in `ecor::async_queue::push_and_wait( T& ev )`, which lends `ev` to 
 completes once the consumer is done with it, the function documents what the caller keeps
 alive.
 
+### Customization points take a member or a free function
+
+A CPO that lets users give their own types a behaviour, such as `ecor::handle` and
+`ecor::async_destroy`, accepts exactly two forms:
+
+- a member function, `obj.f( ctx, args... )`,
+- a free function found by ADL, `f( ctx, obj, args... )`.
+
+The member is preferred, as in `std::ranges::begin`. The context comes first in both forms, also
+where most implementations ignore it: a task's promise takes its context from the coroutine's first
+argument, so the free function can be a coroutine, and a member can pass the context on to a free
+or `static` one. A CPO that has no context to give, such as `ecor::on_error`, leaves it out of both
+forms.
+
+The CPOs of P2300, memory resources and context queries take members only.
+
 ## Common pitfalls
 
 - **Do not assume `set_error_t(std::exception_ptr)` exists** in a sender's signatures unless the

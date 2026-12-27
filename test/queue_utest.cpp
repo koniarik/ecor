@@ -2575,6 +2575,33 @@ TEST_CASE( "event_pump - keeps its own handler, or refers to one given as a refe
         }
 }
 
+namespace
+{
+        /// Has both forms of `handle()`, with a sender type each.
+        struct both_forms_handler
+        {
+                decltype( just() ) handle( task_ctx&, int& )
+                {
+                        return just();
+                }
+        };
+
+        [[maybe_unused]] decltype( just_stopped() ) handle( task_ctx&, both_forms_handler&, int& )
+        {
+                return just_stopped();
+        }
+}  // namespace
+
+TEST_CASE( "handle - prefers the member" )
+{
+        static_assert( std::same_as<
+                       decltype( ecor::handle(
+                           std::declval< task_ctx& >(),
+                           std::declval< both_forms_handler& >(),
+                           std::declval< int& >() ) ),
+                       decltype( just() ) > );
+}
+
 TEST_CASE( "event_pump - an on_error() hook runs next to a hook-less pump with the same sender" )
 {
         nd_mem                     mem;

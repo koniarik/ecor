@@ -119,11 +119,11 @@ using factory_t = task< void > ( * )( task_ctx& );
 struct obj
 {
         src_t& s;
-        auto   async_destroy()
-        {
-                return s.schedule();
-        }
 };
+inline auto async_destroy( task_ctx&, obj& o )
+{
+        return o.s.schedule();
+}
 using promise_v = task< void >::promise_type;
 struct owning_cfg : task_default_cfg
 {

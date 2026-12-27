@@ -7258,9 +7258,9 @@ inline constexpr _wait_until_stopped wait_until_stopped{};
 /// -------------------------------------------------------------------------------
 /// async_arena — asynchronous reference-counted lifetime management
 
-template < typename T >
-concept _has_member_async_destroy = requires( T& obj ) {
-        { obj.async_destroy() } -> sender;
+template < typename Ctx, typename T >
+concept _has_member_async_destroy = requires( Ctx& ctx, T& obj ) {
+        { obj.async_destroy( ctx ) } -> sender;
 };
 
 template < typename Ctx, typename T >
@@ -7269,24 +7269,26 @@ concept _has_adl_async_destroy = requires( Ctx& ctx, T& obj ) {
 };
 
 /// CPO for asynchronous destruction of managed objects. Used by the library to destroy objects with
-/// asynchronous destruction.
+/// asynchronous destruction. Users provide either:
+///  - a member function: `auto async_destroy(task_context auto& ctx)`
+///  - an ADL free function: `auto async_destroy(task_context auto& ctx, T& obj)`
 ///
-/// Users specialize this by providing either:
-///  - A member function: `auto async_destroy(task_context auto& ctx)`
-///  - An ADL free function: `auto async_destroy(task_context auto& ctx, T& obj)`
+/// The returned type must be a sender. The member is preferred over a free function.
 ///
-/// The returned type must be a sender.
-///
+/// A member `async_destroy` may return an `ecor::task`, but not be its coroutine, for the reason
+/// given at `handle`.
 struct _async_destroy_t
 {
         template < typename Ctx, typename T >
         ecor::sender auto operator()( Ctx& ctx, T& obj ) const
         {
-                if constexpr ( _has_adl_async_destroy< Ctx, T > )
-                        return async_destroy( ctx, obj );
+                if constexpr ( _has_member_async_destroy< Ctx, T > )
+                        return obj.async_destroy( ctx );
                 else {
-                        static_assert( _has_member_async_destroy< T > );
-                        return obj.async_destroy();
+                        static_assert(
+                            _has_adl_async_destroy< Ctx, T >,
+                            "object provides no async_destroy() that takes the context" );
+                        return async_destroy( ctx, obj );
                 }
         }
 };
@@ -9849,7 +9851,7 @@ concept _has_adl_handle = requires( Ctx& ctx, H& h, E& e ) {
 ///  - an ADL free function: `auto handle(task_context auto& ctx, H& handler, E& ev)`
 ///
 /// The returned type must be a sender, and the same sender type for every event the handler
-/// accepts — see `pump_config::sender_type`.
+/// accepts — see `pump_config::sender_type`. The member is preferred over a free function.
 ///
 /// A member `handle` may not itself be a coroutine returning `ecor::task`: a task's promise
 /// takes the coroutine's first argument as its context, and for a member function that
@@ -9882,7 +9884,8 @@ concept _has_adl_on_error = requires( H& h, E& e, Ev&... ev ) { on_error( h, e, 
 ///  - a member function: `void on_error(Err& err)`
 ///  - an ADL free function: `void on_error(H& handler, Err& err)`
 ///
-/// Both may take the event as well, `Ev& ev`, as the last argument.
+/// Both may take the event as well, `Ev& ev`, as the last argument. The member is preferred over
+/// a free function.
 struct _on_error_t
 {
         template < typename H, typename E, typename... Ev >
@@ -9907,7 +9910,8 @@ concept _has_adl_on_stopped = requires( H& h, Ev&... ev ) { on_stopped( h, ev...
 ///  - a member function: `void on_stopped()`
 ///  - an ADL free function: `void on_stopped(H& handler)`
 ///
-/// Both may take the event as well, `Ev& ev`, as the last argument.
+/// Both may take the event as well, `Ev& ev`, as the last argument. The member is preferred over
+/// a free function.
 struct _on_stopped_t
 {
         template < typename H, typename... Ev >
@@ -9958,9 +9962,8 @@ template < typename Pump >
 struct _pump_stop_base< Pump, true >
 {
         /// Stop draining and return a sender that completes once the pump is idle, however late it
-        /// is started. A running
-        /// handler is asked to stop through its stop token; events left in the queue stay
-        /// there.
+        /// is started. A running handler is asked to stop through its stop token; events left in
+        /// the queue stay there.
         _exit_sender< _pump_stop_base > stop()
         {
                 static_cast< Pump& >( *this )._stop_src.request_stop();
