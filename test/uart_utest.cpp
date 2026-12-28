@@ -48,7 +48,7 @@
 ///                       raise the interrupts (stands in for DMA + ISR)
 ///   uart_trans       — transaction payload: buffer, TX/RX sizes, error, timeout
 ///   uart             — the driver: owns an ll_source and a
-///                       trnx_circular_buffer, wires ISR callbacks to the
+///                       pipeline_buffer, wires ISR callbacks to the
 ///                       pipeline_buffer cursors, and delivers completions in tick()
 ///
 /// The test cases exercise the full lifecycle: basic exchange, cancellation
@@ -588,8 +588,8 @@ struct capturing_receiver
 };
 
 // Receiver whose set_stopped() immediately starts a pre-constructed follow-up
-// operation. This exercises the re-entry path in query_next_transaction where
-// remove_if fires set_stopped() and the handler calls link_front() on the same
+// operation. This exercises the re-entry path in ll_source::query_next(), which
+// calls set_stopped() while the handler links a new entry into the same
 // list while the traversal is still in progress.
 //
 // The type-erased (void*, fn-ptr) pair avoids a circular type dependency between
@@ -620,10 +620,7 @@ struct _requeue_on_stop_receiver
         {
                 if ( stop_count )
                         ( *stop_count )++;
-                // Inserting a new node into _pending_tx from inside remove_if:
-                // link_front() prepends before the range already captured by
-                // range_remove, so the traversal completes safely and the new
-                // entry is visible on the next query_next_transaction call.
+                // Links a new entry at the back of the source while query_next() drains it.
                 if ( start_followup )
                         start_followup( followup_op );
         }
@@ -644,6 +641,14 @@ struct _requeue_on_stop_receiver
                 return env{};
         }
 };
+
+static constinit pipeline_buffer< int*, 4 > global_pipeline_buffer;
+
+TEST_CASE( "pipeline_buffer - a global one is initialised at compile time" )
+{
+        CHECK( global_pipeline_buffer.empty() );
+        CHECK_FALSE( global_pipeline_buffer.has_tx() );
+}
 
 TEST_CASE( "pipeline_buffer - full() counts across the wrap of the cursors" )
 {
@@ -747,7 +752,7 @@ TEST_CASE( "Test_Transaction_Cancellation_Pending" )
         stop_src.request_stop();
 
         // Now execute tick. The transaction is pending in the source, but stop
-        // is requested. query_next_transaction should catch it.
+        // is requested. query_next() should catch it.
         t.u.tick();
         t.ctx.core.run_once();
 
@@ -945,17 +950,14 @@ TEST_CASE( "Test_Transaction_Errors_Comprehensive" )
 
                 std::memcpy( buffer, c.arg.data(), c.arg.size() );
 
-                // We need to capture the specific error value, but capturing_receiver doesn't store
-                // the error code. It just counts.
-                // We trust the mock provides the correct error if it errors at all.
-                // If we want to verify the specific error code, we need a better receiver or modify
-                // capturing_receiver.
-                // For now, let's verify that it DOES error.
+                uart_error error = uart_error::none;
 
                 auto op = t.u.transact( buffer, c.arg.size() )
                               .connect(
                                   capturing_receiver{
-                                      .value_count = &value_count, .error_count = &error_count } );
+                                      .value_count = &value_count,
+                                      .error_count = &error_count,
+                                      .error_value = &error } );
                 op.start();
 
                 t.run_until( [&] {
@@ -964,6 +966,7 @@ TEST_CASE( "Test_Transaction_Errors_Comprehensive" )
 
                 CAPTURE( c.arg );
                 CHECK( error_count == 1 );
+                CHECK( error == c.expected );
                 CHECK( value_count == 0 );
         }
 }
@@ -1036,7 +1039,7 @@ TEST_CASE( "Test_Transaction_Destruction_Cleanup" )
         // Now we tick.
         // If the operation state did not unlink itself from the source's list,
         // this will likely crash (use-after-free).
-        // If it unlinked correctly, the list is empty, and query_next_transaction returns nullptr.
+        // If it unlinked correctly, the list is empty, and query_next() returns nullptr.
         t.u.tick();
         t.ctx.core.run_once();
 
@@ -1387,7 +1390,7 @@ TEST_CASE( "Test_UART_Tx_Errors_Among_Replies" )
 TEST_CASE( "Test_Transaction_Stop_All_Pending" )
 {
         // Three transactions queued, all stopped before tick() calls
-        // query_next_transaction. All three should receive set_stopped(), none
+        // query_next(). All three should receive set_stopped(), none
         // should receive set_value() or set_error().
         uart_test_context t;
 
@@ -1442,12 +1445,8 @@ TEST_CASE( "Test_Transaction_Stop_All_Pending" )
 TEST_CASE( "Test_Transaction_Stop_Mixed_Pending" )
 {
         // Three transactions queued. The middle one (B) is stopped before tick()
-        // calls query_next_transaction. A and C should complete with set_value();
+        // calls query_next(). A and C should complete with set_value();
         // B should complete with set_stopped().
-        //
-        // NOTE: this also exercises the re-entry risk: the live completions of A
-        // and C via run_until/tick could (in a coroutine scenario) schedule new
-        // transactions into _pending_tx during remove_if's traversal of the list.
         uart_test_context t;
 
         inplace_stop_source stop_b;
@@ -1489,13 +1488,9 @@ TEST_CASE( "Test_Transaction_Stop_Mixed_Pending" )
 TEST_CASE( "Test_Transaction_Stop_Requeue" )
 {
         // Op A is stopped while pending. Its set_stopped() immediately starts
-        // op B by calling link_front() on the same list that remove_if is
-        // currently traversing.
-        //
-        // Expected: A receives set_stopped(); B is inserted before the traversal
-        // range (link_front prepends before old first) so it is not visited in
-        // this pass and is safe. It is then picked up by the next
-        // query_next_transaction call and completes with set_value().
+        // op B on the source that query_next() is draining. B is linked at the
+        // back, so the same call goes on to return it, and it completes with
+        // set_value().
         uart_test_context t;
 
         inplace_stop_source stop_a;
@@ -1524,13 +1519,14 @@ TEST_CASE( "Test_Transaction_Stop_Requeue" )
         oa.start();
         stop_a.request_stop();
 
-        // tick() -> query_next_transaction -> remove_if -> set_stopped -> start(B)
+        // tick() -> query_next() -> set_stopped() -> start(B)
         t.u.tick();
         t.ctx.core.run_once();
 
         CHECK( stopped_a );
+        CHECK( t.u._source.empty() );
+        CHECK( t.u._trnxs.enqueue == 1 );
 
-        // B was inserted during remove_if and must now complete normally.
         t.run_until( [&] {
                 return value_b;
         } );

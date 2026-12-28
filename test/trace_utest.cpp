@@ -51,7 +51,6 @@ enum class ev : uint8_t
         set_stopped,
         return_v,
         return_void,
-        destroy_with_continuation,
         unhandled_exception,
         final_suspend,
         await_resume,
@@ -166,11 +165,6 @@ struct rec_trace
                 if ( g_log )
                         g_log->push( ev::return_void, &p );
         }
-        void on_destroy_with_continuation( auto& p ) noexcept
-        {
-                if ( g_log )
-                        g_log->push( ev::destroy_with_continuation, &p );
-        }
         void on_unhandled_exception( auto& p ) noexcept
         {
                 if ( g_log )
@@ -252,6 +246,7 @@ struct _tr_recv_int
         using receiver_concept = receiver_t;
         int*        out        = nullptr;
         task_error* err_out    = nullptr;
+        bool*       stopped    = nullptr;
 
         void set_value( int v ) noexcept
         {
@@ -265,6 +260,8 @@ struct _tr_recv_int
         }
         void set_stopped() noexcept
         {
+                if ( stopped )
+                        *stopped = true;
         }
 };
 
@@ -400,7 +397,6 @@ TEST_CASE( "trace - A1 int task value completion" )
         CHECK( log.count( ev::final_suspend ) == 1 );
         CHECK( log.count( ev::set_error ) == 0 );
         CHECK( log.count( ev::set_stopped ) == 0 );
-        CHECK( log.count( ev::destroy_with_continuation ) == 0 );
         CHECK( log.count( ev::unhandled_exception ) == 0 );
 
         // return_v carries the correct value
@@ -473,7 +469,6 @@ TEST_CASE( "trace - A2 void task completion" )
         CHECK( log.count( ev::set_value ) == 1 );
         CHECK( log.count( ev::set_error ) == 0 );
         CHECK( log.count( ev::set_stopped ) == 0 );
-        CHECK( log.count( ev::destroy_with_continuation ) == 0 );
         CHECK( log.count( ev::unhandled_exception ) == 0 );
         CHECK( log.count( ev::final_suspend ) == 1 );
 }
@@ -525,7 +520,6 @@ TEST_CASE( "trace - A3 throwing task unhandled exception and set_error" )
         CHECK( log.count( ev::return_void ) == 0 );
         CHECK( log.count( ev::set_value ) == 0 );
         CHECK( log.count( ev::set_stopped ) == 0 );
-        CHECK( log.count( ev::destroy_with_continuation ) == 0 );
 }
 
 TEST_CASE( "trace - A4 on_dealloc gets the frame on_alloc got" )
@@ -669,7 +663,6 @@ TEST_CASE( "trace - B2 await child error propagates" )
         CHECK( log.count( ev::set_stopped ) == 0 );
         // Error/stop bypasses the coroutine body; final_suspend is NOT reached.
         CHECK( log.count( ev::final_suspend ) == 0 );
-        CHECK( log.count( ev::destroy_with_continuation ) == 0 );
         CHECK( log.count( ev::dealloc ) == 1 );
 
         // await_set_error carries the correct error value
@@ -722,7 +715,6 @@ TEST_CASE( "trace - B3 await child stop propagates" )
         CHECK( log.count( ev::set_stopped ) == 1 );
         // Error/stop bypasses the coroutine body; final_suspend is NOT reached.
         CHECK( log.count( ev::final_suspend ) == 0 );
-        CHECK( log.count( ev::destroy_with_continuation ) == 0 );
         CHECK( log.count( ev::dealloc ) == 1 );
 }
 
@@ -791,7 +783,7 @@ TEST_CASE( "trace - B4 two consecutive co_awaits" )
 
 // ─── Group C — Edge cases ────────────────────────────────────────────────────
 
-TEST_CASE( "trace - C1 destroy_with_continuation when op destroyed before await fires" )
+TEST_CASE( "trace - C1 op destroyed before await fires: only the frame is freed" )
 {
         nd_mem    mem;
         task_ctx  ctx{ mem };
@@ -799,22 +791,22 @@ TEST_CASE( "trace - C1 destroy_with_continuation when op destroyed before await 
         g_log = &log;
 
         ll_source< unit, set_value_t( int ) > src;
+        bool                                  stopped = false;
 
         {
                 // Scope-limit the op_state so it is destroyed while the task is still
                 // suspended waiting on src.
                 int  out = 0;
-                auto op  = tr_await_int( ctx, src ).connect( _tr_recv_int{ &out } );
+                auto op =
+                    tr_await_int( ctx, src ).connect( _tr_recv_int{ &out, nullptr, &stopped } );
                 op.start();
                 ctx.core.run_once();  // task suspends on co_await src.schedule()
-                // op destroyed here — task frame still alive, continuation still set
+                // op destroyed here, with the task still suspended
         }
 
         g_log = nullptr;
 
-        // destroy_with_continuation must have fired
-        CHECK( log.count( ev::destroy_with_continuation ) == 1 );
-
+        CHECK_FALSE( stopped );
         // dealloc must have fired (frame freed)
         CHECK( log.count( ev::dealloc ) == 1 );
 
@@ -822,14 +814,8 @@ TEST_CASE( "trace - C1 destroy_with_continuation when op destroyed before await 
         CHECK( log.count( ev::final_suspend ) == 0 );
         CHECK( log.count( ev::set_value ) == 0 );
         CHECK( log.count( ev::set_error ) == 0 );
+        CHECK( log.count( ev::set_stopped ) == 0 );
         CHECK( log.count( ev::await_resume ) == 0 );
-
-        // destroy_with_continuation.who is the promise address (same as promise_construct.who)
-        auto dwci = idx_of( log, ev::destroy_with_continuation );
-        auto pci  = idx_of( log, ev::promise_construct );
-        REQUIRE( dwci.size() == 1 );
-        REQUIRE( pci.size() == 1 );
-        CHECK( log.evs[dwci[0]].who == log.evs[pci[0]].who );
 }
 
 TEST_CASE( "trace - C2 alloc failure: on_alloc fires with null; no downstream hooks" )
@@ -929,7 +915,7 @@ TEST_CASE( "trace - C3 two tasks parallel events do not corrupt each other" )
 }
 
 TEST_CASE_TEMPLATE(
-    "trace - C4 destroying a suspended chain reports the tasks whose continuation it completes",
+    "trace - C4 destroying a suspended chain completes none of its tasks",
     CFG,
     rec_cfg,
     _rec_owning_cfg )
@@ -940,8 +926,10 @@ TEST_CASE_TEMPLATE(
         g_log = &log;
 
         ll_source< unit, set_value_t() > src;
+        bool                             stopped = false;
         {
-                auto op = tr_await_void_child< CFG >( ctx, src ).connect( _tr_recv_void{} );
+                auto op = tr_await_void_child< CFG >( ctx, src )
+                              .connect( _tr_recv_void{ nullptr, nullptr, &stopped } );
                 op.start();
                 ctx.core.run_once();
                 ctx.core.run_once();
@@ -949,14 +937,10 @@ TEST_CASE_TEMPLATE(
 
         g_log = nullptr;
 
-        bool const owning = _task_cfg_promise_owns_operations< CFG >;
-        auto       pci    = idx_of( log, ev::promise_construct );
-        auto       dwci   = idx_of( log, ev::destroy_with_continuation );
-        REQUIRE( pci.size() == 2 );
-        REQUIRE( dwci.size() == ( owning ? 2 : 1 ) );
-        CHECK( log.evs[dwci[0]].who == log.evs[pci[1]].who );
-        if ( owning )
-                CHECK( log.evs[dwci[1]].who == log.evs[pci[0]].who );
+        CHECK_FALSE( stopped );
+        CHECK( log.count( ev::promise_construct ) == 2 );
+        CHECK( log.count( ev::set_stopped ) == 0 );
+        CHECK( log.count( ev::await_set_stopped ) == 0 );
         CHECK( log.count( ev::dealloc ) == 2 );
 }
 

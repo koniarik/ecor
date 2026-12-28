@@ -3967,15 +3967,6 @@ struct task_default_trace
         {
         }
 
-        /// Called when the coroutine frame is being torn down while a continuation was still
-        /// attached — meaning the task never delivered a completion to it. The promise will
-        /// synthesize `set_stopped` for the continuation after this hook returns. Useful for
-        /// spotting tasks abandoned by their op_state. `promise` is the promise's
-        /// `_promise_core`.
-        ECOR_FORCE_INLINE void on_destroy_with_continuation( auto& /*promise*/ ) noexcept
-        {
-        }
-
         /// Called when an exception escapes the coroutine body. The promise translates it into
         /// `set_error(task_error::task_unhandled_exception)` once the coroutine has suspended for
         /// the last time.
@@ -4306,9 +4297,8 @@ using _promise_node_base_t =
 /// 1. `_start_op()` starts a task at most once: it stores the task's receiver, `_cont_obj`, and
 ///    the receiver's completion rows, `_cont_vtable`, and schedules the coroutine. `_cont_obj`
 ///    stays set from then on, which tells `_destroy_frame()` that the node was built.
-/// 2. The receiver completes at most once: `_cont_vtable` is cleared before a row is called, so
-///    that a frame destroyed later, or by the receiver during the call, does not complete it
-///    again. A started frame destroyed while `_cont_vtable` is set completes it stopped.
+/// 2. The receiver completes at most once: `_cont_vtable` is cleared before a row is called.
+///    Destroying a started frame does not complete it.
 /// 3. Every resumption after a `co_await` of a sender goes through `_promise_type::_resume()`,
 ///    which first destroys the operation state of that `co_await`, when the promise owns it.
 /// 4. A frame that a `_task_op` holds is destroyed only through `_destroy_coroutine()`, which
@@ -4387,22 +4377,15 @@ struct ECOR_EMPTY_BASES _promise_core : _promise_debug_base_t< DebugParent >,
                         h.destroy();
         }
 
-        /// Destroys the pending operation state, the ready-list node and the frame, in this order,
-        /// then completes a continuation still attached with `set_stopped`.
+        /// Destroys the pending operation state, the ready-list node and the frame, in this order.
         ECOR_NOINLINE void _destroy_frame( std::coroutine_handle<> h ) noexcept
                 requires( _destructor_free )
         {
-                auto* const vt  = std::exchange( _cont_vtable, nullptr );
-                void* const obj = _cont_obj;
                 this->_destroy_await_op();
                 if constexpr ( _lazy_node )
-                        if ( obj )
+                        if ( _cont_obj )
                                 _node._destroy_node();
-                if ( vt )
-                        trace.on_destroy_with_continuation( *this );
                 h.destroy();
-                if ( vt )
-                        vt->invoke( set_stopped_t{}, obj );
         }
 
         /// Starts the task whose coroutine is `h` and whose promise is `promise`, null when `h`
@@ -4449,24 +4432,18 @@ struct ECOR_EMPTY_BASES _promise_core : _promise_debug_base_t< DebugParent >,
         void invoke_set_stopped()
         {
                 trace.on_set_stopped( *this );
-                // With `_destructor_free`, `_destroy_frame()` takes the continuation before a
-                // child's stop.
-                if constexpr ( !_destructor_free )
-                        ECOR_ASSERT( _cont_vtable );
+                ECOR_ASSERT( _cont_vtable );
                 if ( _cont_vtable ) {
                         auto* r = std::exchange( _cont_vtable, nullptr );
                         r->invoke( set_stopped_t{}, _cont_obj );
                 }
         }
 
-        /// A promise destroyed with its continuation still attached completes it stopped.
-        ~_promise_core() noexcept
+        // Must stay out of line: without it every coroutine destroys the node in its own code,
+        // which is larger at `-Og`.
+        ECOR_NOINLINE ~_promise_core() noexcept
                 requires( !_destructor_free )
         {
-                if ( _cont_vtable ) {
-                        trace.on_destroy_with_continuation( *this );
-                        _cont_vtable->invoke( set_stopped_t{}, _cont_obj );
-                }
         }
 
 #ifdef ECOR_DEFAULT_ASSERT
@@ -4474,7 +4451,7 @@ struct ECOR_EMPTY_BASES _promise_core : _promise_debug_base_t< DebugParent >,
         ~_promise_core() noexcept
                 requires( _destructor_free )
         {
-                ECOR_ASSERT( !_cont_vtable && !_awaited.cleanup );
+                ECOR_ASSERT( !_awaited.cleanup );
         }
 #else
         ~_promise_core()
@@ -5174,6 +5151,7 @@ struct _task_op
         /// coroutines still suspended mid-execution and coroutines parked at final_suspend
         /// (done() == true). The final awaiter leaves the coroutine suspended, so the runtime does
         /// not free the frame automatically — the holder of the handle is responsible in all cases.
+        /// Destroying an unfinished task does not complete its receiver.
         ///
         ~_task_op()
         {
@@ -7846,7 +7824,7 @@ private:
                 c.store( static_cast< uint16_t >( _own( c ) + 1 ), std::memory_order_release );
         }
 
-        T _data[N];
+        T _data[N]{};
 };
 
 /// -------------------------------------------------------------------------------

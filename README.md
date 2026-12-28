@@ -168,6 +168,9 @@ ecor::task<void> wait_for_event(
 }
 ```
 
+Destroying the operation state of a running task destroys the task and what it awaits. The task's
+receiver is not completed.
+
 ### Cooperative Scheduling — `ecor::suspend`
 
 Use `co_await ecor::suspend;` to yield from the current task, placing it at the back of the
@@ -1589,11 +1592,7 @@ ecor::task<void, small_cfg> blink(ecor::task_ctx& ctx)
 
 The promise destroys the operation state when the coroutine resumes, just before the `co_await`
 returns. A task destroyed while suspended destroys the pending operation state first, before the
-coroutine's locals, as it does without the option, and completes its receiver stopped once its
-frame is gone. Destroying a chain of tasks that await each other therefore completes the outermost
-receiver after every frame of the chain is gone; without the option, the outer frames still exist
-at that point. The trace hook `on_destroy_with_continuation` fires for every task of the chain,
-not only for the innermost.
+coroutine's locals, as it does without the option.
 
 > `task_holder`'s deduction guide assumes `task_default_cfg`: spell out a holder of such tasks,
 > as in `ecor::task_holder<small_cfg, ecor::task_ctx, factory_t>`.

@@ -2971,7 +2971,7 @@ TEST_CASE_TEMPLATE(
                 ctx.core.run_once();
         }
         CHECK( !queued_at_destruction );
-        CHECK( log == std::vector< std::string >{ "t:stopped" } );
+        CHECK( log.empty() );
 }
 
 TEST_CASE( "_sigs_front - moves a signature to the front and keeps the others in order" )

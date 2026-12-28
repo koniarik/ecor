@@ -5299,7 +5299,7 @@ TEST_CASE_TEMPLATE(
                 CHECK( wa_counted::alive == 3 );  // the stored value and the two parameters
         }
         CHECK( wa_counted::alive == 0 );
-        CHECK( delivered == -2 );
+        CHECK( delivered == 0 );
         CHECK( mem.live == 0 );
 }
 
@@ -12086,7 +12086,7 @@ TEST_CASE_TEMPLATE(
                 REQUIRE( !src.empty() );
                 CHECK( src.front().key == 1 );
         }
-        CHECK( stopped == 1 );
+        CHECK( stopped == 0 );
         REQUIRE( !src.empty() );
         CHECK( src.front().key == 2 );
 
@@ -12121,7 +12121,7 @@ TEST_CASE_TEMPLATE(
                 ctx.core.run_once();
                 ctx.core.run_once();
         }
-        CHECK( stopped == 1 );
+        CHECK( stopped == 0 );
         CHECK( broadcast( src, []( auto& e ) {
                        e.set_value();
                } ) == 1 );
@@ -12151,7 +12151,7 @@ TEST_CASE_TEMPLATE(
                 CHECK( !src.empty() );
         }
         CHECK( src.empty() );
-        CHECK( stopped == 1 );
+        CHECK( stopped == 0 );
         CHECK( values == 0 );
 }
 
@@ -12201,7 +12201,7 @@ TEST_CASE_TEMPLATE(
                 src.front().set_value();
         }
         CHECK( src.empty() );
-        CHECK( stopped == 1 );
+        CHECK( stopped == 0 );
         CHECK( values == 0 );
         CHECK( !ctx.core.run_once() );
 }
@@ -12246,7 +12246,7 @@ TEST_CASE_TEMPLATE(
         }
         CHECK( !linked_at_destruction );
         CHECK( src.empty() );
-        CHECK( stopped == 1 );
+        CHECK( stopped == 0 );
 }
 
 struct _destruction_log_entry
@@ -12299,48 +12299,7 @@ TEST_CASE_TEMPLATE(
         }
         CHECK( log == "cp" );
         CHECK( src.empty() );
-        CHECK( stopped == 1 );
-}
-
-struct _log_copy_on_stopped
-{
-        using receiver_concept = ecor::receiver_t;
-
-        std::string const* log;
-        std::string*       at_stopped;
-
-        void set_value() noexcept
-        {
-        }
-        void set_error( task_error ) noexcept
-        {
-        }
-        void set_stopped() noexcept
-        {
-                *at_stopped = *log;
-        }
-};
-
-TEST_CASE_TEMPLATE(
-    "task - with promise_owns_operations a destroyed chain completes stopped after all its frames",
-    CFG,
-    task_default_cfg,
-    _owning_cfg,
-    _debug_parent_cfg,
-    _owning_debug_parent_cfg )
-{
-        nd_mem           mem;
-        task_ctx         ctx{ mem };
-        _plain_ll_source src;
-        std::string      log, at_stopped = "none";
-        {
-                auto op = parent_logging_destruction< CFG >( ctx, src, log )
-                              .connect( _log_copy_on_stopped{ &log, &at_stopped } );
-                op.start();
-                ctx.core.run_once();
-                ctx.core.run_once();
-        }
-        CHECK( at_stopped == ( CFG::promise_owns_operations ? "cp" : "c" ) );
+        CHECK( stopped == 0 );
 }
 
 struct _reschedule_then_stop
@@ -12486,7 +12445,7 @@ TEST_CASE_TEMPLATE(
                         ctx.core.run_once();
                         CHECK( destroyed == 0 );
                 }
-                CHECK( stopped == 1 );
+                CHECK( stopped == 0 );
                 CHECK( destroyed == 1 );
         }
         SUBCASE( "when it fails in start() and its task is destroyed" )
@@ -12770,7 +12729,7 @@ TEST_CASE_TEMPLATE_DEFINE(
         }
         CHECK( values == 0 );
         CHECK( errors == 0 );
-        CHECK( stopped == 1 );
+        CHECK( stopped == 0 );
         CHECK( src.empty() );
         CHECK( !ctx.core.run_once() );
 }
@@ -13305,7 +13264,7 @@ static task< void > set_stopped_helper( task_ctx&, ll_source< unit, set_value_t(
         co_await src.schedule();
 }
 
-TEST_CASE( "~_task_op calls set_stopped" )
+TEST_CASE( "task - destroying a pending operation does not complete its receiver" )
 {
         nd_mem   mem;
         task_ctx ctx{ mem };
@@ -13340,9 +13299,9 @@ TEST_CASE( "~_task_op calls set_stopped" )
                 op.start();
                 ctx.core.run_once();  // Task suspends on src.schedule()
         }
-        // op destroyed -> should trigger set_stopped
 
-        CHECK( stopped );
+        CHECK_FALSE( stopped );
+        CHECK( src.empty() );
 }
 
 TEST_CASE( "task cleanup on destruction before start" )

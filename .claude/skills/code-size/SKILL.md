@@ -438,12 +438,18 @@ and x86-64; on a 64-bit host whose `max_align_t` is 8-byte aligned it grows from
 
 GCC calls the promise destructor from each coroutine's ramp, for a frame whose setup fails, and
 from its destroy path, so a promise with a non-trivial destructor costs every coroutine function
-the same amount whatever its body awaits. The default promise has two reasons for one: its
-ready-list node unlinks itself, and an attached continuation is completed stopped. With
-`promise_owns_operations` neither is in the destructor: the node lives in raw storage that
-`_launch()` builds when the task starts, and `_destroy_frame()` destroys it and completes the
-continuation. That saves 28 bytes per coroutine whatever it awaits (20 in the ramp, 8 in the
-actor): −20980 / −22612 (LTO off / on, −1.6% / −1.9%) on the 1000-coroutine owning program,
+the same amount whatever its body awaits. The default promise has one because its ready-list node
+unlinks itself. It also used to complete an attached continuation stopped; dropping that saved
+4.3 to 4.6 bytes per coroutine, −38496 over the suite with no probe larger, and 16 to 20 bytes
+per program in the owning configuration. With no destructor of its own, though, the promise leaves
+each coroutine to destroy the node at its offset, 4 bytes more per coroutine at `-Og`: +484 on the
+100-coroutine program. An empty `ECOR_NOINLINE` destructor takes that back (−12 against the
+completing one) for +24 on the same program at `-Os` and about 10 on small ones; without
+`ECOR_NOINLINE` it is inlined and byte-identical to none. With `promise_owns_operations` the node
+is not in the destructor: it lives in raw storage that `_launch()` builds when the task starts,
+and `_destroy_frame()` destroys it. Taking both out of the destructor saved 28 bytes per
+coroutine whatever it awaits (20 in the ramp, 8 in the actor): −20980 / −22612
+(LTO off / on, −1.6% / −1.9%) on the 1000-coroutine owning program,
 −2244 / −2124 (−1.9% / −2.0%) on the 100-coroutine one. The node keeps the coroutine handle,
 since the ready list can no longer cast it to the promise: one pointer of RAM per frame. The
 constructor writes only the core and the resume function into the node's storage, so the stores

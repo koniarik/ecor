@@ -19,7 +19,8 @@ options:
   --no-baseline             do not compare with the baseline
   --fail-on-growth          with --against: exit with 1 when a probe grew past the tolerance
                             against REF's header, which needs no baseline for the toolchain
-  --extra-flags FLAGS       appended to every compile, for instance -fopt-info-inline-all
+  --extra-flags=FLAGS       appended to every compile, for instance -fopt-info-inline-all;
+                            several are separated by `;`
   --why                     with explain: also compare GCC's inlining decisions, from the dumps
                             of -fdump-ipa-inline-details, which it adds to the flags
 
@@ -338,7 +339,7 @@ def main():
     if args.why:
         if args.command != 'explain':
             sys.exit('--why is an option of explain')
-        args.extra_flags = ' '.join(filter(None, [args.extra_flags, '-fdump-ipa-inline-details']))
+        args.extra_flags = ';'.join(filter(None, [args.extra_flags, '-fdump-ipa-inline-details']))
 
     build = args.build_dir.resolve()
     build.mkdir(parents=True, exist_ok=True)
