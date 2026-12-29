@@ -29,6 +29,7 @@
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -1195,7 +1196,8 @@ struct circular_buffer_allocator
         /// returned pointer is valid until the memory resource is destroyed or the memory is
         /// deallocated.
         ///
-        /// Throws std::bad_alloc if allocation fails.
+        /// Throws std::bad_alloc if allocation fails, or calls std::abort() when built without
+        /// exceptions.
         ///
         T* allocate( std::size_t n )
         {
@@ -1206,7 +1208,11 @@ struct circular_buffer_allocator
                 void*       ptr   = _buffer->allocate( bytes, alignof( T ) );
 
                 if ( !ptr )
+#ifdef __cpp_exceptions
                         throw std::bad_alloc();
+#else
+                        std::abort();
+#endif
 
                 return static_cast< T* >( ptr );
         }
