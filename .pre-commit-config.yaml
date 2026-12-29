@@ -19,13 +19,6 @@ repos:
         args: ["-style=file"]
         require_serial: false
         additional_dependencies: ["clang-format==22.1.8"]
-      - id: cmake-format
-        name: cmake-format
-        entry: cmake-format
-        args: [--in-place]
-        language: python
-        types: [cmake]
-        additional_dependencies: ["cmakelang==0.6.13"]
       - id: markdown-line-length
         name: markdown line length (max 100)
         entry: scripts/check_md_line_length.py

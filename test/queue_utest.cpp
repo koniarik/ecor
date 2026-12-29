@@ -6736,4 +6736,204 @@ TEST_CASE( "event_pump - on_error() may get an event its handler has moved from"
         CHECK( mem.live == 0 );
 }
 
+namespace
+{
+        /// Completes at once and calls `*on_destroy` when its operation state is destroyed.
+        struct hook_sender
+        {
+                using sender_concept        = sender_t;
+                using completion_signatures = ecor::completion_signatures< set_value_t() >;
+
+                std::function< void() >* on_destroy;
+
+                template < typename R >
+                struct op
+                {
+                        using operation_state_concept = operation_state_t;
+
+                        op( std::function< void() >* f, R recv )
+                          : on_destroy( f )
+                          , r( std::move( recv ) )
+                        {
+                        }
+
+                        op( op&& ) = delete;
+
+                        ~op()
+                        {
+                                ( *on_destroy )();
+                        }
+
+                        void start() noexcept
+                        {
+                                r.set_value();
+                        }
+
+                        std::function< void() >* on_destroy;
+                        R                        r;
+                };
+
+                template < typename R >
+                op< R > connect( R r ) const
+                {
+                        return { on_destroy, std::move( r ) };
+                }
+        };
+
+        struct hook_handler
+        {
+                std::function< void() > on_destroy;
+        };
+
+        hook_sender handle( task_ctx& /*ctx*/, hook_handler& h, int& /*ev*/ )
+        {
+                return { &h.on_destroy };
+        }
+
+        struct hook_queue_cfg : queue_default_cfg< de_mem >
+        {
+                using push_and_wait_signatures = completion_signatures< set_value_t() >;
+        };
+
+        using hook_queue = async_queue< hook_queue_cfg, int >;
+
+        struct hook_pump_cfg : pump_default_cfg< task_ctx, hook_sender >
+        {
+                static constexpr bool is_stoppable = true;
+        };
+
+        using hook_pump_t = event_pump< hook_pump_cfg, hook_queue, hook_handler& >;
+}  // namespace
+
+TEST_CASE( "event_pump - is not idle while a handler's operation state is destroyed" )
+{
+        nd_mem                     tmem;
+        task_ctx                   ctx{ tmem };
+        de_mem                     mem;
+        hook_queue                 q{ mem };
+        std::string                out;
+        std::vector< std::string > log;
+        op_slot                    slot;
+        int                        destroyed = 0;
+        hook_handler               h;
+        hook_pump_t                p{ ctx, q, h };
+
+        h.on_destroy = [&] {
+                ++destroyed;
+                CHECK( !p.idle() );
+                slot.emplace_from( [&] {
+                            return p.stop().connect( self_destroying_recv{ &log, &slot } );
+                    } )
+                    .start();
+                ctx.core.run_n( 8 );
+                CHECK( log.empty() );
+        };
+        p.start();
+        ctx.core.run_n( 4 );
+
+        int  ev = 1;
+        auto op = q.push_and_wait( ev ).connect( de_call_recv{ &out } );
+
+        SUBCASE( "call" )
+        {
+                op.start();
+                ctx.core.run_n( 8 );
+                CHECK( out == "value" );
+        }
+        SUBCASE( "item" )
+        {
+                CHECK( q.try_push( 1 ) );
+                ctx.core.run_n( 8 );
+        }
+        CHECK( destroyed == 1 );
+        CHECK( p.idle() );
+        CHECK( log == std::vector< std::string >{ "value" } );
+        CHECK( slot.untouched() );
+        CHECK( mem.live == 0 );
+}
+
+namespace
+{
+        /// Calls `*on_destroy` when it is destroyed, unless it was moved from.
+        struct hook_event
+        {
+                explicit hook_event( std::function< void() >* f )
+                  : on_destroy( f )
+                {
+                }
+
+                hook_event( hook_event&& other ) noexcept
+                  : on_destroy( std::exchange( other.on_destroy, nullptr ) )
+                {
+                }
+
+                ~hook_event()
+                {
+                        if ( on_destroy )
+                                ( *on_destroy )();
+                }
+
+                std::function< void() >* on_destroy;
+        };
+
+        hook_sender handle( task_ctx& /*ctx*/, hook_handler& h, hook_event& /*ev*/ )
+        {
+                return { &h.on_destroy };
+        }
+
+        struct hook_event_queue_cfg : queue_default_cfg< de_mem >
+        {
+                static constexpr bool trivially_copyable_only = false;
+        };
+
+        using hook_event_queue = async_queue< hook_event_queue_cfg, hook_event >;
+        using hook_event_pump  = event_pump< hook_pump_cfg, hook_event_queue, hook_handler& >;
+}  // namespace
+
+TEST_CASE( "event_pump - finish() from a destructor that the end of a handler runs" )
+{
+        std::function< void() >  nothing = [] {};
+        std::function< void() >  finish;
+        std::function< void() >* on_event_destroy = &nothing;
+        nd_mem                   tmem;
+        task_ctx                 ctx{ tmem };
+        de_mem                   mem;
+        hook_event_queue         q{ mem };
+        int                      handled = 0;
+        hook_handler             h;
+        hook_event_pump          p{ ctx, q, h };
+
+        finish = [&] {
+                CHECK( !p.idle() );
+                p.finish();
+        };
+
+        SUBCASE( "the handler's operation state" )
+        {
+                h.on_destroy = [&] {
+                        ++handled;
+                        p.finish();
+                };
+        }
+        SUBCASE( "the event" )
+        {
+                h.on_destroy = [&] {
+                        ++handled;
+                };
+                on_event_destroy = &finish;
+        }
+        p.start();
+        ctx.core.run_n( 4 );
+        CHECK( q.try_push( hook_event{ on_event_destroy } ) );
+        ctx.core.run_n( 8 );
+        CHECK( handled == 1 );
+        CHECK( p.idle() );
+
+        CHECK( q.try_push( hook_event{ &nothing } ) );
+        ctx.core.run_n( 8 );
+        CHECK( handled == 1 );
+        CHECK( q.size() == 1 );
+        CHECK( p.idle() );
+}
+
 }  // namespace ecor

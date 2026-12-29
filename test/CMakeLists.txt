@@ -31,6 +31,23 @@ target_include_directories(ecor_release_checks
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(ecor_release_checks PRIVATE ecor)
 
+# Tasks in a program where only some files are built with exceptions. The file
+# without them comes first: the linker keeps the first copy of a shared
+# function.
+if(NOT MSVC)
+  add_executable(
+    ecor_mixed_exceptions ${CMAKE_CURRENT_SOURCE_DIR}/mixed_exceptions_off.cpp
+                          ${CMAKE_CURRENT_SOURCE_DIR}/mixed_exceptions_on.cpp)
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/mixed_exceptions_off.cpp
+    PROPERTIES COMPILE_OPTIONS -fno-exceptions)
+  target_include_directories(ecor_mixed_exceptions
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(ecor_mixed_exceptions PRIVATE ecor)
+  target_compile_definitions(ecor_mixed_exceptions PRIVATE ECOR_DEFAULT_ASSERT)
+  add_test(NAME ecor_mixed_exceptions COMMAND ecor_mixed_exceptions)
+endif()
+
 # GDB pretty-printer tests (three-phase: gen → run → eval)
 add_executable(ecor_gdb_test ${CMAKE_CURRENT_SOURCE_DIR}/gdb_test.cpp)
 target_include_directories(ecor_gdb_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

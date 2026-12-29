@@ -650,6 +650,25 @@ TEST_CASE( "pipeline_buffer - a global one is initialised at compile time" )
         CHECK_FALSE( global_pipeline_buffer.has_tx() );
 }
 
+namespace
+{
+        struct explicit_default
+        {
+                explicit explicit_default() = default;
+                int value;
+        };
+}  // namespace
+
+TEST_CASE( "pipeline_buffer - an element type may have an explicit default constructor" )
+{
+        pipeline_buffer< explicit_default, 2 > b;
+        explicit_default                       e;
+        e.value = 7;
+        b.push( e );
+        REQUIRE( b.has_tx() );
+        CHECK( b.tx_front().value == 7 );
+}
+
 TEST_CASE( "pipeline_buffer - full() counts across the wrap of the cursors" )
 {
         pipeline_buffer< int, 4 > b;

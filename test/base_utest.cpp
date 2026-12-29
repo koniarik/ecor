@@ -13089,6 +13089,98 @@ TEST_CASE( "_manual_slot - is empty when the value's destructor runs" )
         CHECK( destroyed == 1 );
 }
 
+TEST_CASE( "_raw_slot - builds what the call returns in place, whatever its constructors" )
+{
+        _raw_slot< ms_immovable > im;
+        ms_immovable&             v = im.emplace_from( [] {
+                return ms_immovable{ 4 };
+        } );
+        CHECK( &v == &*im );
+        CHECK( im->v == 4 );
+        im.destroy_then_clear();
+
+        _raw_slot< ms_forwarding > fw;
+        fw.emplace_from( [] {
+                return ms_forwarding( 5 );
+        } );
+        CHECK( fw->v == 5 );
+        fw.destroy_then_clear();
+
+        _raw_slot< std::string > str;
+        CHECK( str.emplace( 3, 'a' ) == "aaa" );
+        str.destroy_then_clear();
+}
+
+namespace
+{
+
+        struct rs_asks_owner
+        {
+                _raw_slot< rs_asks_owner >* owner;
+                bool*                       was_full;
+
+                ~rs_asks_owner()
+                {
+                        *was_full = owner->has_value();
+                }
+        };
+
+}  // namespace
+
+TEST_CASE( "_raw_slot - the owner decides whether it is full while the value is destroyed" )
+{
+        _raw_slot< rs_asks_owner > o;
+        CHECK( !o.has_value() );
+
+        bool was_full = false;
+        o.emplace_from( [&] {
+                return rs_asks_owner{ &o, &was_full };
+        } );
+        CHECK( o.has_value() );
+        o.destroy_then_clear();
+        CHECK( was_full );
+        CHECK( !o.has_value() );
+
+        o.emplace_from( [&] {
+                return rs_asks_owner{ &o, &was_full };
+        } );
+        o.clear_then_destroy();
+        CHECK( !was_full );
+        CHECK( !o.has_value() );
+}
+
+TEST_CASE( "_raw_slot - stays empty when the call that makes the value throws" )
+{
+        _raw_slot< ms_immovable > o;
+        CHECK_THROWS_AS(
+            o.emplace_from( []() -> ms_immovable {
+                    throw 1;
+            } ),
+            int );
+        CHECK( !o.has_value() );
+}
+
+TEST_CASE( "_raw_slot - its destructor leaves the value alone" )
+{
+        static_assert( std::is_trivially_destructible_v< _raw_slot< ms_counted > > );
+
+        int destroyed = 0;
+        {
+                _raw_slot< ms_counted > o;
+                o.emplace_from( [&] {
+                        return ms_counted{ &destroyed };
+                } );
+        }
+        CHECK( destroyed == 0 );
+
+        _raw_slot< ms_counted > o;
+        o.emplace_from( [&] {
+                return ms_counted{ &destroyed };
+        } );
+        o.destroy_then_clear();
+        CHECK( destroyed == 1 );
+}
+
 namespace
 {
         struct _tl_link : zll::ll_base< _tl_link >

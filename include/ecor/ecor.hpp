@@ -114,6 +114,13 @@
 namespace ecor
 {
 
+/// The files of one program may differ in this.
+#ifdef __cpp_exceptions
+inline constexpr bool _has_exceptions = true;
+#else
+inline constexpr bool _has_exceptions = false;
+#endif
+
 template < typename T >
 struct _tag
 {
@@ -3185,8 +3192,82 @@ inline constexpr _just_stopped_t just_stopped{};
 
 // ------------------------------------------------------------------------------
 
-/// Storage for one `T` whose owner knows when it is full, such as a task's result. An owner that
-/// has to ask needs a `std::optional`.
+/// Storage for one `T` whose owner chooses whether it counts as full while the value is destroyed.
+/// `std::optional` leaves that open, and it matters when the value's destructor may look at the
+/// owner.
+///
+/// Its own destructor leaves the value alone.
+template < typename T >
+struct _raw_slot
+{
+        _raw_slot() noexcept
+        {
+        }
+
+        _raw_slot( _raw_slot const& )            = delete;
+        _raw_slot& operator=( _raw_slot const& ) = delete;
+
+        template < typename... Args >
+        T& emplace( Args&&... args ) noexcept( std::is_nothrow_constructible_v< T, Args... > )
+        {
+                ECOR_ASSERT( !_set );
+                T& v = *::new ( static_cast< void* >( _buf ) ) T( (Args&&) args... );
+                _set = true;
+                return v;
+        }
+
+        /// Builds the `T` that `f()` returns in place, so `T` may be immovable.
+        template < typename F >
+        T& emplace_from( F&& f )
+        {
+                ECOR_ASSERT( !_set );
+                T& v = *::new ( static_cast< void* >( _buf ) ) T( f() );
+                _set = true;
+                return v;
+        }
+
+        T& operator*() noexcept
+        {
+                ECOR_ASSERT( _set );
+                return *_ptr();
+        }
+
+        T* operator->() noexcept
+        {
+                ECOR_ASSERT( _set );
+                return _ptr();
+        }
+
+        [[nodiscard]] bool has_value() const noexcept
+        {
+                return _set;
+        }
+
+        void destroy_then_clear() noexcept
+        {
+                ECOR_ASSERT( _set );
+                _ptr()->~T();
+                _set = false;
+        }
+
+        void clear_then_destroy() noexcept
+        {
+                ECOR_ASSERT( _set );
+                _set = false;
+                _ptr()->~T();
+        }
+
+private:
+        T* _ptr() noexcept
+        {
+                return std::launder( reinterpret_cast< T* >( _buf ) );
+        }
+
+        alignas( T ) unsigned char _buf[sizeof( T )];
+        bool _set = false;
+};
+
+/// Storage for one `T` whose owner knows when it is full, such as a task's result.
 ///
 /// Holds in every build:
 /// - The value stays at one address from `emplace()` to `reset()`: this type cannot be copied or
@@ -3221,15 +3302,13 @@ struct _manual_slot
         /// Precondition: holds a value.
         T& operator*() noexcept
         {
-                ECOR_ASSERT( _set );
-                return _u._v;
+                return *_v;
         }
 
         /// Precondition: holds a value.
         T* operator->() noexcept
         {
-                ECOR_ASSERT( _set );
-                return &_u._v;
+                return _v.operator->();
         }
 
         /// Precondition: empty.
@@ -3237,46 +3316,27 @@ struct _manual_slot
                 requires( std::is_constructible_v< T, Args... > )
         T& emplace( Args&&... args ) noexcept( std::is_nothrow_constructible_v< T, Args... > )
         {
-                ECOR_ASSERT( !_set );
-                T* p = ::new ( static_cast< void* >( &_u._v ) ) T( (Args&&) args... );
-                _set = true;
-                return *p;
+                return _v.emplace( (Args&&) args... );
         }
 
         /// Destroy the value, if any.
         void reset() noexcept
         {
-                if constexpr ( std::is_trivially_destructible_v< T > )
-                        _set = false;
-                else
+                if constexpr ( !std::is_trivially_destructible_v< T > )
                         _destroy();
+                else if ( _v.has_value() )
+                        _v.clear_then_destroy();
         }
 
 private:
-        /// One copy per `T`, shared by every site that resets one. The flag clears before the
-        /// destructor runs, so a destructor that reaches back into the owner finds this empty.
+        /// One copy per `T`, shared by every site that resets one.
         ECOR_NOINLINE void _destroy() noexcept
         {
-                if ( !_set )
-                        return;
-                _set = false;
-                _u._v.~T();
+                if ( _v.has_value() )
+                        _v.clear_then_destroy();
         }
 
-        union _storage
-        {
-                _storage() noexcept
-                {
-                }
-                ~_storage()
-                        requires( std::is_trivially_destructible_v< T > )
-                = default;
-                ~_storage()
-                {
-                }
-                T _v;
-        } _u;
-        bool _set = false;
+        _raw_slot< T > _v;
 };
 
 template < typename T >
@@ -4824,9 +4884,9 @@ struct _promise_return_mixin< Promise, void >
 };
 
 /// Whether an exception escaped a task's body. Without exceptions it is empty and always unset.
+template < bool Exceptions >
 struct _exception_flag
 {
-#ifdef __cpp_exceptions
         void set() noexcept
         {
                 _set = true;
@@ -4839,7 +4899,11 @@ struct _exception_flag
 
 private:
         bool _set = false;
-#else
+};
+
+template <>
+struct _exception_flag< false >
+{
         static void set() noexcept
         {
         }
@@ -4848,7 +4912,6 @@ private:
         {
                 return false;
         }
-#endif
 };
 
 /// Promise type for the task. This implements the promise interface required for C++ coroutines,
@@ -4864,10 +4927,12 @@ private:
 /// - Provides the await_transform function that wraps any sender into _task_awaitable, which allows
 ///   co_awaiting on senders from the task coroutine.
 ///
-template < typename Task >
+/// `Exceptions` keeps the functions of files built with and without exceptions apart when both are
+/// linked into one program.
+template < typename Task, bool Exceptions = _has_exceptions >
 struct _promise_type
   : _promise_core_of< typename Task::config_type, typename Task::_error_completions >,
-    _promise_return_mixin< _promise_type< Task >, typename Task::value_type >
+    _promise_return_mixin< _promise_type< Task, Exceptions >, typename Task::value_type >
 {
         using value_type = typename Task::value_type;
         using cfg_type   = typename Task::config_type;
@@ -5060,7 +5125,9 @@ struct _promise_type
         }
 
 private:
-        ECOR_NO_UNIQUE_ADDRESS _exception_flag _threw;
+        /// Must stay the last member: files built with and without exceptions pass each other's
+        /// tasks around, so the rest of the layout must not depend on `Exceptions`.
+        ECOR_NO_UNIQUE_ADDRESS _exception_flag< Exceptions > _threw;
 };
 
 /// Operation state for the task sender. This is the type returned by the connect() function of the
@@ -7047,8 +7114,11 @@ struct _task_holder_base : _reschedulable, private _stop_source_env< true >
 
         /// Schedule the first task run. The task does not start immediately; it runs on the next
         /// `task_core` tick.
+        ///
+        /// To be called once.
         void start()
         {
+                ECOR_ASSERT( !_op );
                 _reschedule();
         }
 
@@ -7736,6 +7806,11 @@ struct pipeline_buffer
             "Size of circular buffer must be less than 65536" );
         static_assert( std::is_trivial_v< T > );
 
+        constexpr pipeline_buffer() noexcept
+          : _data()
+        {
+        }
+
         [[nodiscard]] bool full() const noexcept
         {
                 return static_cast< uint16_t >( _own( enqueue ) - _other( deliver ) ) == N;
@@ -7824,7 +7899,7 @@ private:
                 c.store( static_cast< uint16_t >( _own( c ) + 1 ), std::memory_order_release );
         }
 
-        T _data[N]{};
+        T _data[N];
 };
 
 /// -------------------------------------------------------------------------------
@@ -10244,16 +10319,12 @@ struct event_pump
         /// Precondition: no handler is running and no event is being released, as when `idle()` is
         /// true or the sender from `stop()` has completed.
         ///
-        /// A running handler's operation state lives inside the pump, so destroying the pump
-        /// would destroy that handler's coroutine at an arbitrary suspension point, without it
-        /// ever seeing its stop token. Being parked on the queue is fine: the waiter list
-        /// entry unlinks itself. An item taken but not yet handled is destroyed and its node
-        /// returned through the queue; a taken `push_and_wait()` call completes with
-        /// `set_stopped()` through its operation state, or never when the queue's
-        /// `push_and_wait_signatures` has no stopped row.
+        /// An item taken but not yet handled is destroyed. A taken `push_and_wait()` call
+        /// completes with `set_stopped()`, or never when the queue's `push_and_wait_signatures`
+        /// lacks it.
         ~event_pump()
         {
-                ECOR_ASSERT( !_op );
+                ECOR_ASSERT( !_op.has_value() );
                 if ( auto* n = this->_kept ) {
                         if constexpr ( Queue::_traits::call )
                                 if ( n->_desc->kind == _queue_node_kind::call ) {
@@ -10283,7 +10354,7 @@ struct event_pump
         /// stays true.
         [[nodiscard]] bool idle() const noexcept
         {
-                return !_op && !this->_kept;
+                return !_op.has_value() && !this->_kept;
         }
 
 private:
@@ -10358,25 +10429,21 @@ private:
         /// the stop request through its environment.
         void _resume()
         {
-                // Releasing an event may admit a producer whose receiver calls `finish()`.
-                if constexpr ( Queue::_traits::producers_park ) {
-                        if ( _op ) {
-                                _release_handled();
-                                this->resume();
-                                return;
-                        }
-                } else {
+                // The release runs user code, which may call `finish()`.
+                if ( _op.has_value() ) {
                         _release_handled();
+                        this->resume();
+                        return;
                 }
 
                 if ( this->_kept ) {
                         _visit_kept( [&]( auto& e ) {
-                                _op.emplace( [&] {
+                                _op.emplace_from( [&] {
                                         return ecor::handle( _ctx, _h, e )
                                             .connect( _handler_recv{ this } );
                                 } );
                         } );
-                        _op->value.start();
+                        _op->start();
                         return;
                 }
 
@@ -10403,11 +10470,12 @@ private:
 
         /// Whatever was in flight has completed by the time the pump is scheduled again; a handler
         /// that finished also releases the event it was given.
+        ///
+        /// `idle()` must be false for all user code that runs in here.
         void _release_handled()
         {
-                if ( _op ) {
-                        _op.reset();
-                        // Held until released: `idle()` must be false for code that runs in there.
+                if ( _op.has_value() ) {
+                        _op.destroy_then_clear();
                         if ( _queue_node* n = this->_kept ) {
                                 _q._release_kept( *n );
                                 this->_kept = nullptr;
@@ -10472,7 +10540,7 @@ private:
         Queue&                         _q;
         ECOR_NO_UNIQUE_ADDRESS Handler _h;
 
-        std::optional< _call_result< _handler_op_t > > _op;
+        _raw_slot< _handler_op_t > _op;
         /// The queue closed under the pump; only a closeable queue does.
         ECOR_NO_UNIQUE_ADDRESS std::conditional_t< _closeable, bool, _absent< bool > >
                                _queue_done{};
