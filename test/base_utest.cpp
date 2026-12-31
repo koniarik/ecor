@@ -828,6 +828,50 @@ TEST_CASE( "_absent - empty, distinct per type, constructible from anything" )
 
 namespace
 {
+        struct qo_ref_t : _query_object< qo_ref_t >
+        {
+        };
+        struct qo_int_t : _query_object< qo_int_t, std::is_integral >
+        {
+        };
+        struct qo_mutable_t : _query_object< qo_mutable_t >
+        {
+        };
+        struct qo_answers
+        {
+                std::string name;
+
+                [[nodiscard]] std::string const& query( qo_ref_t /*tag*/ ) const noexcept
+                {
+                        return name;
+                }
+                [[nodiscard]] int query( qo_int_t /*tag*/ ) const noexcept
+                {
+                        return 42;
+                }
+                [[nodiscard]] int query( qo_mutable_t /*tag*/ ) noexcept
+                {
+                        return 1;
+                }
+        };
+}  // namespace
+
+TEST_CASE( "_query_object - returns the answer unchanged, callable only where there is one" )
+{
+        static_assert(
+            std::same_as< std::invoke_result_t< qo_ref_t, qo_answers& >, std::string const& > );
+        static_assert( std::same_as< std::invoke_result_t< qo_int_t, qo_answers >, int > );
+        static_assert( std::is_nothrow_invocable_v< qo_int_t, qo_answers > );
+        static_assert( !std::invocable< qo_mutable_t, qo_answers& > );
+        static_assert( !std::invocable< qo_int_t, empty_env > );
+
+        qo_answers const o{ "a" };
+        CHECK( &qo_ref_t{}( o ) == &o.name );
+        CHECK( qo_int_t{}( o ) == 42 );
+}
+
+namespace
+{
         struct bi_a
         {
         };
@@ -15523,6 +15567,1961 @@ TEST_CASE( "suspend - stop requested before suspension fires set_stopped" )
         CHECK_FALSE( body_reached );
 }
 
+// schedule() on a task_core
+
+/// Counts completions; it cannot be stopped.
+struct sched_recv
+{
+        using receiver_concept = receiver_t;
+
+        int* values;
+
+        void set_value() noexcept
+        {
+                ++*values;
+        }
+};
+
+struct sched_stop_recv
+{
+        using receiver_concept = receiver_t;
+
+        int*               values;
+        int*               stops;
+        inplace_stop_token token;
+
+        void set_value() noexcept
+        {
+                ++*values;
+        }
+
+        void set_stopped() noexcept
+        {
+                ++*stops;
+        }
+
+        [[nodiscard]] stop_token_env< inplace_stop_token > get_env() const noexcept
+        {
+                return { token };
+        }
+};
+
+struct sched_not_comparable
+{
+        using scheduler_concept = scheduler_tag;
+
+        [[nodiscard]] static auto schedule() noexcept
+        {
+                return just();
+        }
+
+        [[nodiscard]] static forward_progress_guarantee
+        query( get_forward_progress_guarantee_t /*tag*/ ) noexcept
+        {
+                return forward_progress_guarantee::parallel;
+        }
+};
+
+TEST_CASE( "scheduler - task_core_scheduler is one, equal to those of the same core" )
+{
+        static_assert( scheduler< task_core_scheduler > );
+        static_assert( scheduler< task_core_scheduler const& > );
+        static_assert( !scheduler< sched_not_comparable > );
+        static_assert( !scheduler< task_core > );
+        static_assert( !scheduler< int > );
+
+        task_core a;
+        task_core b;
+
+        CHECK( a.sched() == a.sched() );
+        CHECK( a.sched() != b.sched() );
+        CHECK(
+            get_forward_progress_guarantee( a.sched() ) ==
+            forward_progress_guarantee::weakly_parallel );
+}
+
+TEST_CASE( "schedule - can stop only where the receiver can be stopped" )
+{
+        using sender_t = decltype( ecor::schedule( std::declval< task_core_scheduler >() ) );
+
+        static_assert( std::same_as<
+                       _sender_completions_t< sender_t, empty_env >,
+                       completion_signatures< set_value_t() > > );
+        static_assert( std::same_as<
+                       _sender_completions_t< sender_t, stop_token_env< inplace_stop_token > >,
+                       completion_signatures< set_value_t(), set_stopped_t() > > );
+}
+
+TEST_CASE( "schedule - completes once, inside a later run_once()" )
+{
+        task_core core;
+        int       values = 0;
+
+        auto op = ecor::schedule( core.sched() ).connect( sched_recv{ &values } );
+        CHECK( core.idle() );
+
+        op.start();
+        CHECK( values == 0 );
+        CHECK( !core.idle() );
+
+        CHECK( core.run_once() );
+        CHECK( values == 1 );
+        CHECK( !core.run_once() );
+        CHECK( values == 1 );
+}
+
+TEST_CASE( "schedule - operations complete in the order they were started" )
+{
+        task_core core;
+        int       first  = 0;
+        int       second = 0;
+
+        auto op2 = ecor::schedule( core.sched() ).connect( sched_recv{ &second } );
+        auto op1 = ecor::schedule( core.sched() ).connect( sched_recv{ &first } );
+        op1.start();
+        op2.start();
+
+        CHECK( core.run_once() );
+        CHECK( first == 1 );
+        CHECK( second == 0 );
+
+        CHECK( core.run_once() );
+        CHECK( second == 1 );
+}
+
+TEST_CASE( "schedule - a stop requested before its turn completes it stopped" )
+{
+        task_core           core;
+        inplace_stop_source stop;
+        int                 values = 0;
+        int                 stops  = 0;
+
+        auto op = ecor::schedule( core.sched() )
+                      .connect( sched_stop_recv{ &values, &stops, stop.get_token() } );
+
+        SUBCASE( "after start" )
+        {
+                op.start();
+                stop.request_stop();
+        }
+        SUBCASE( "before start" )
+        {
+                stop.request_stop();
+                op.start();
+        }
+        CHECK( stops == 0 );
+
+        CHECK( core.run_once() );
+        CHECK( stops == 1 );
+        CHECK( values == 0 );
+        CHECK( !core.run_once() );
+}
+
+TEST_CASE( "schedule - an operation destroyed while it waits never completes" )
+{
+        task_core core;
+        int       values = 0;
+
+        {
+                auto op = ecor::schedule( core.sched() ).connect( sched_recv{ &values } );
+                op.start();
+        }
+
+        CHECK( core.idle() );
+        CHECK( !core.run_once() );
+        CHECK( values == 0 );
+}
+
+TEST_CASE( "schedule - the receiver may destroy the operation in its completion" )
+{
+        task_core                  core;
+        inplace_stop_source        stop;
+        op_slot                    slot;
+        std::vector< std::string > log;
+
+        auto& op = slot.emplace_from( [&] {
+                return ecor::schedule( core.sched() )
+                    .connect( self_destroying_recv{ &log, &slot, stop.get_token() } );
+        } );
+        op.start();
+
+        SUBCASE( "value" )
+        {
+                CHECK( core.run_once() );
+                CHECK( log == std::vector< std::string >{ "value" } );
+        }
+        SUBCASE( "stopped" )
+        {
+                stop.request_stop();
+                CHECK( core.run_once() );
+                CHECK( log == std::vector< std::string >{ "stopped" } );
+        }
+        CHECK( slot.untouched() );
+}
+
+static task< void > sched_task( task_ctx& ctx, std::vector< int >& log )
+{
+        log.push_back( 1 );
+        co_await ecor::schedule( ctx.core.sched() );
+        log.push_back( 2 );
+}
+
+TEST_CASE( "schedule - awaited in a task" )
+{
+        nd_mem             mem;
+        task_ctx           ctx{ mem };
+        std::vector< int > log;
+
+        auto op = sched_task( ctx, log ).connect( _dummy_receiver{} );
+        op.start();
+
+        CHECK( ctx.core.run_once() );
+        CHECK( log == std::vector< int >{ 1 } );
+        CHECK( ctx.core.run_once() );  // the schedule operation completes
+        CHECK( log == std::vector< int >{ 1 } );
+        CHECK( ctx.core.run_once() );  // the task resumes
+        CHECK( log == std::vector< int >{ 1, 2 } );
+}
+
+// -----------------------------------------------------------------------
+// read_env and the scheduler queries
+
+/// Keeps the scheduler it receives; its environment answers the three scheduler queries, each with
+/// another core.
+struct re_recv
+{
+        using receiver_concept = receiver_t;
+
+        struct env_t
+        {
+                task_core* cores;
+
+                [[nodiscard]] task_core_scheduler query( get_scheduler_t /*tag*/ ) const noexcept
+                {
+                        return cores[0].sched();
+                }
+
+                [[nodiscard]] task_core_scheduler
+                query( get_start_scheduler_t /*tag*/ ) const noexcept
+                {
+                        return cores[1].sched();
+                }
+
+                [[nodiscard]] task_core_scheduler
+                query( get_delegation_scheduler_t /*tag*/ ) const noexcept
+                {
+                        return cores[2].sched();
+                }
+        };
+
+        task_core*                            cores;
+        std::optional< task_core_scheduler >* result;
+
+        void set_value( task_core_scheduler sch ) noexcept
+        {
+                *result = sch;
+        }
+
+        [[nodiscard]] env_t get_env() const noexcept
+        {
+                return { cores };
+        }
+};
+
+TEST_CASE( "scheduler queries - callable only on an environment that answers them" )
+{
+        using task_env_t =
+            env_type< _promise_core_of< task_default_cfg, completion_signatures<> > >;
+
+        static_assert( std::invocable< get_scheduler_t, task_env_t > );
+        static_assert( std::invocable< get_start_scheduler_t, task_env_t > );
+        static_assert( std::invocable< get_delegation_scheduler_t, task_env_t > );
+        static_assert( !std::invocable< get_scheduler_t, empty_env > );
+        static_assert( !std::invocable< get_start_scheduler_t, empty_env > );
+        static_assert( !std::invocable< get_delegation_scheduler_t, empty_env > );
+        static_assert( !std::invocable< get_scheduler_t, stop_token_env< inplace_stop_token > > );
+}
+
+TEST_CASE( "read_env - completes with what the query returns" )
+{
+        static_assert( std::same_as<
+                       _sender_completions_t<
+                           decltype( ecor::read_env( ecor::get_stop_token ) ),
+                           empty_env >,
+                       completion_signatures< set_value_t( never_stop_token ) > > );
+        static_assert( std::same_as<
+                       _sender_completions_t<
+                           decltype( ecor::read_env( ecor::get_scheduler ) ),
+                           re_recv::env_t >,
+                       completion_signatures< set_value_t( task_core_scheduler ) > > );
+}
+
+TEST_CASE( "read_env - reads the environment of its receiver inside start()" )
+{
+        task_core                            cores[3];
+        std::optional< task_core_scheduler > result;
+        re_recv const                        recv{ cores, &result };
+
+        auto sch   = ecor::read_env( ecor::get_scheduler ).connect( recv );
+        auto start = ecor::read_env( ecor::get_start_scheduler ).connect( recv );
+        auto deleg = ecor::read_env( ecor::get_delegation_scheduler ).connect( recv );
+        CHECK( !result );
+
+        sch.start();
+        REQUIRE( result );
+        CHECK( *result == cores[0].sched() );
+        start.start();
+        CHECK( *result == cores[1].sched() );
+        deleg.start();
+        CHECK( *result == cores[2].sched() );
+}
+
+TEST_CASE( "read_env - the receiver may destroy the operation in its completion" )
+{
+        inplace_stop_source        stop;
+        op_slot                    slot;
+        std::vector< std::string > log;
+
+        auto& op = slot.emplace_from( [&] {
+                return ecor::read_env( ecor::get_stop_token )
+                    .connect( self_destroying_recv{ &log, &slot, stop.get_token() } );
+        } );
+        op.start();
+
+        CHECK( log == std::vector< std::string >{ "value" } );
+        CHECK( slot.untouched() );
+}
+
+using re_log = std::vector< std::optional< task_core_scheduler > >;
+
+template < typename CFG >
+static task< void, CFG > re_child( task_ctx& /*ctx*/, re_log& log )
+{
+        log.emplace_back( co_await ecor::read_env( ecor::get_scheduler ) );
+}
+
+template < typename CFG >
+static task< void, CFG > re_task( task_ctx& /*ctx*/, task_ctx& other, re_log& log, bool& stoppable )
+{
+        log.emplace_back( co_await ecor::read_env( ecor::get_scheduler ) );
+        log.emplace_back( co_await ecor::read_env( ecor::get_start_scheduler ) );
+        log.emplace_back( co_await ecor::read_env( ecor::get_delegation_scheduler ) );
+        log.emplace_back( co_await ( ecor::read_env( ecor::get_scheduler ) | ecor::unstoppable ) );
+        log.emplace_back(
+            co_await ecor::when_any(
+                ecor::read_env( ecor::get_scheduler ), ecor::read_env( ecor::get_scheduler ) ) );
+        stoppable = ( co_await ecor::read_env( ecor::get_stop_token ) ).stop_possible();
+        co_await re_child< CFG >( other, log );
+}
+
+TEST_CASE_TEMPLATE(
+    "read_env - a task names the core it runs on as its scheduler",
+    CFG,
+    task_default_cfg,
+    _owning_cfg,
+    _debug_parent_cfg,
+    _owning_debug_parent_cfg )
+{
+        nd_mem              mem;
+        task_ctx            ctx{ mem };
+        task_ctx            other{ mem };
+        inplace_stop_source stop;
+        op_slot             slot;
+        re_log              log;
+        bool                stoppable = false;
+
+        std::vector< std::string > completions;
+        auto&                      op = slot.emplace_from( [&] {
+                return re_task< CFG >( ctx, other, log, stoppable )
+                    .connect( self_destroying_recv{ &completions, &slot, stop.get_token() } );
+        } );
+        op.start();
+
+        // The start, then one resumption after each of the first six awaits.
+        for ( int i = 0; i < 7; ++i )
+                CHECK( ctx.core.run_once() );
+        CHECK( stoppable );
+        CHECK( log == re_log( 5, ctx.core.sched() ) );
+        CHECK( ctx.core.idle() );
+
+        CHECK( other.core.run_once() );
+        CHECK( log.size() == 5 );
+        CHECK( other.core.run_once() );
+        REQUIRE( log.size() == 6 );
+        CHECK( log.back() == other.core.sched() );
+
+        CHECK( completions.empty() );
+        CHECK( ctx.core.run_once() );
+        CHECK( completions == std::vector< std::string >{ "value" } );
+}
+
+
+// -----------------------------------------------------------------------
+// continues_on
+
+/// Has no stop token, and counts what it receives.
+struct co_recv
+{
+        using receiver_concept = receiver_t;
+
+        int* values;
+
+        void set_value( auto&&... /*vals*/ ) noexcept
+        {
+                ++*values;
+        }
+};
+
+TEST_CASE( "continues_on - each completion waits for its turn on the scheduler" )
+{
+        task_core   core;
+        wa_source_t a;
+        wa_log      log;
+
+        auto op = ( a.schedule() | ecor::continues_on( core.sched() ) ).connect( wa_recv{ &log } );
+        op.start();
+        CHECK( core.idle() );
+
+        SUBCASE( "a value" )
+        {
+                a.query_next()->set_value( 4 );
+                CHECK( log.calls() == 0 );
+                CHECK( core.run_once() );
+                CHECK( log.values == 1 );
+                CHECK( log.value == 4 );
+        }
+        SUBCASE( "an error of the value's type" )
+        {
+                a.query_next()->set_error( 5 );
+                CHECK( log.calls() == 0 );
+                CHECK( core.run_once() );
+                CHECK( log.errors == 1 );
+                CHECK( log.error == 5 );
+        }
+        SUBCASE( "a stop" )
+        {
+                a.query_next()->set_stopped();
+                CHECK( log.calls() == 0 );
+                CHECK( core.run_once() );
+                CHECK( log.stops == 1 );
+        }
+        CHECK( log.calls() == 1 );
+        CHECK( !core.run_once() );
+}
+
+TEST_CASE( "continues_on - a stop requested before its turn drops the kept completion" )
+{
+        task_core           core;
+        wa_source_t         a;
+        wa_log              log;
+        inplace_stop_source stop;
+
+        auto op =
+            ( a.schedule() | ecor::continues_on( core.sched() ) ).connect( wa_recv{ &log, &stop } );
+        op.start();
+        a.query_next()->set_value( 4 );
+        stop.request_stop();
+        CHECK( log.calls() == 0 );
+
+        CHECK( core.run_once() );
+        CHECK( log.stops == 1 );
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "continues_on - completion signatures" )
+{
+        using stop_env = stop_token_env< inplace_stop_token >;
+        using ref_t =
+            decltype( std::declval< ll_source< unit, set_value_t( int const& ) >& >().schedule() | ecor::continues_on( std::declval< task_core_scheduler >() ) );
+        using call_t = decltype( ecor::continues_on(
+            std::declval< ll_source< unit, set_value_t( int const& ) >& >().schedule(),
+            std::declval< task_core_scheduler >() ) );
+        using error_t =
+            decltype( ecor::just_error( 1 ) | ecor::continues_on( std::declval< task_core_scheduler >() ) );
+
+        static_assert( std::same_as< ref_t, call_t > );
+        static_assert( std::same_as<
+                       _sender_completions_t< ref_t, empty_env >,
+                       completion_signatures< set_value_t( int ) > > );
+        static_assert( std::same_as<
+                       _sender_completions_t< ref_t, stop_env >,
+                       completion_signatures< set_value_t( int ), set_stopped_t() > > );
+        static_assert( std::same_as<
+                       _sender_completions_t< error_t, empty_env >,
+                       completion_signatures< set_error_t( int ) > > );
+        static_assert( !std::invocable< continues_on_t, int > );
+}
+
+TEST_CASE( "continues_on - the kept arguments are destroyed with the operation" )
+{
+        wa_counted::alive = 0;
+        task_core           core;
+        wa_counted_source_t a;
+        int                 calls = 0;
+        {
+                auto op = ( a.schedule() | ecor::continues_on( core.sched() ) )
+                              .connect( lt_any_recv{ &calls } );
+                op.start();
+                a.query_next()->set_value( wa_counted{ 5 } );
+                CHECK( wa_counted::alive == 1 );
+                SUBCASE( "before its turn" )
+                {
+                }
+                SUBCASE( "after its turn" )
+                {
+                        CHECK( core.run_once() );
+                        CHECK( calls == 1 );
+                }
+        }
+        CHECK( wa_counted::alive == 0 );
+        CHECK( !core.run_once() );
+}
+
+TEST_CASE( "continues_on - a move-only value" )
+{
+        task_core              core;
+        std::unique_ptr< int > got;
+
+        auto op =
+            ( ecor::just( std::make_unique< int >( 4 ) ) | ecor::continues_on( core.sched() ) )
+                .connect( lt_ptr_recv{ &got } );
+        op.start();
+        CHECK( !got );
+        CHECK( core.run_once() );
+        REQUIRE( got );
+        CHECK( *got == 4 );
+}
+
+TEST_CASE( "continues_on - the sender before it sees the receiver's environment" )
+{
+        task_core cores[3];
+        task_core other;
+
+        std::optional< task_core_scheduler > result;
+
+        auto op = ( ecor::read_env( ecor::get_scheduler ) | ecor::continues_on( other.sched() ) )
+                      .connect( re_recv{ cores, &result } );
+        op.start();
+        CHECK( !result );
+        CHECK( other.run_once() );
+        CHECK( result == cores[0].sched() );
+}
+
+TEST_CASE( "continues_on - one after another moves through both cores" )
+{
+        task_core          first;
+        task_core          second;
+        std::vector< int > log;
+        int                values = 0;
+
+        auto op = ( ecor::just() | ecor::continues_on( first.sched() ) | ecor::then( [&] {
+                            log.push_back( 1 );
+                    } ) |
+                    ecor::continues_on( second.sched() ) | ecor::then( [&] {
+                            log.push_back( 2 );
+                    } ) )
+                      .connect( co_recv{ &values } );
+        op.start();
+        CHECK( !second.run_once() );
+        CHECK( first.run_once() );
+        CHECK( log == std::vector< int >{ 1 } );
+        CHECK( !first.run_once() );
+        CHECK( second.run_once() );
+        CHECK( log == std::vector< int >{ 1, 2 } );
+        CHECK( values == 1 );
+}
+
+TEST_CASE( "continues_on - the receiver may destroy the operation in its completion" )
+{
+        task_core                  core;
+        wa_source_t                a;
+        inplace_stop_source        stop;
+        std::vector< std::string > log;
+        op_slot                    slot;
+
+        auto& op = slot.emplace_from( [&] {
+                return ( a.schedule() | ecor::continues_on( core.sched() ) )
+                    .connect( self_destroying_recv{ &log, &slot, stop.get_token() } );
+        } );
+        op.start();
+
+        std::string expected;
+        SUBCASE( "the value" )
+        {
+                a.query_next()->set_value( 1 );
+                expected = "value";
+        }
+        SUBCASE( "an error" )
+        {
+                a.query_next()->set_error( 1 );
+                expected = "error";
+        }
+        SUBCASE( "a stop of the sender before it" )
+        {
+                a.query_next()->set_stopped();
+                expected = "stopped";
+        }
+        SUBCASE( "a stop while it waits for its turn" )
+        {
+                a.query_next()->set_value( 1 );
+                stop.request_stop();
+                expected = "stopped";
+        }
+        CHECK( log.empty() );
+        CHECK( core.run_once() );
+        CHECK( log == std::vector< std::string >{ expected } );
+        CHECK( slot.untouched() );
+}
+
+TEST_CASE_TEMPLATE(
+    "continues_on - after a task that finishes with co_return",
+    CFG,
+    task_default_cfg,
+    _owning_cfg )
+{
+        poison_mem                 mem;
+        task_ctx                   ctx{ mem };
+        task_core                  other;
+        std::vector< std::string > log;
+        op_slot                    slot;
+
+        slot.emplace_from( [&] {
+                    return ( tc_returns_int< CFG >( ctx, log ) |
+                             ecor::continues_on( other.sched() ) )
+                        .connect( self_destroying_recv{ &log, &slot } );
+            } )
+            .start();
+        CHECK( ctx.core.run_once() );
+        CHECK( log == std::vector< std::string >{ "local" } );
+        CHECK( mem.all_freed() );
+        CHECK( other.run_once() );
+        CHECK( log == std::vector< std::string >{ "local", "value" } );
+        CHECK( mem.freed_untouched() );
+        CHECK( slot.untouched() );
+}
+
+static task< void > co_task( task_ctx& /*ctx*/, task_core& other, std::vector< int >& log )
+{
+        log.push_back( 1 );
+        co_await (
+            ecor::just( 2 ) | ecor::continues_on( other.sched() ) | ecor::then( [&log]( int v ) {
+                    log.push_back( v );
+            } ) );
+        log.push_back( 3 );
+}
+
+TEST_CASE( "continues_on - a task that awaits it resumes on its own core" )
+{
+        nd_mem             mem;
+        task_ctx           ctx{ mem };
+        task_core          other;
+        std::vector< int > log;
+
+        auto op = co_task( ctx, other, log ).connect( _dummy_receiver{} );
+        op.start();
+        CHECK( ctx.core.run_once() );
+        CHECK( log == std::vector< int >{ 1 } );
+        CHECK( ctx.core.idle() );
+
+        CHECK( other.run_once() );
+        CHECK( log == std::vector< int >{ 1, 2 } );
+
+        CHECK( ctx.core.run_once() );
+        CHECK( log == std::vector< int >{ 1, 2, 3 } );
+        CHECK( other.idle() );
+}
+
+/// Its `schedule()` fails with an `int`.
+struct co_failing_sched
+{
+        using scheduler_concept = scheduler_tag;
+
+        int error;
+
+        [[nodiscard]] auto schedule() const noexcept
+        {
+                return just_error( error );
+        }
+
+        [[nodiscard]] static forward_progress_guarantee
+        query( get_forward_progress_guarantee_t /*tag*/ ) noexcept
+        {
+                return forward_progress_guarantee::parallel;
+        }
+
+        bool operator==( co_failing_sched const& ) const noexcept = default;
+};
+
+TEST_CASE( "continues_on - an error of the scheduling operation replaces the kept completion" )
+{
+        op_slot                    slot;
+        std::vector< std::string > log;
+
+        auto snd = ecor::just( std::make_unique< int >( 1 ) ) |
+                   ecor::continues_on( co_failing_sched{ 6 } );
+        static_assert( std::same_as<
+                       _sender_completions_t< decltype( snd ), empty_env >,
+                       completion_signatures<
+                           set_value_t( std::unique_ptr< int > ),
+                           set_error_t( int ) > > );
+
+        slot.emplace_from( [&] {
+                    return std::move( snd ).connect( self_destroying_recv{ &log, &slot } );
+            } )
+            .start();
+        CHECK( log == std::vector< std::string >{ "error" } );
+        CHECK( slot.untouched() );
+}
+
+TEST_CASE( "continues_on - completions that differ only in how they pass the value" )
+{
+        task_core                                                     core;
+        ll_source< unit, set_value_t( int ), set_stopped_t() >        a;
+        ll_source< unit, set_value_t( int const& ), set_stopped_t() > b;
+        wa_log                                                        log;
+
+        auto op = ( a.schedule() | ecor::let_stopped( [&] {
+                            return b.schedule();
+                    } ) |
+                    ecor::continues_on( core.sched() ) )
+                      .connect( wa_recv{ &log } );
+        op.start();
+        a.query_next()->set_stopped();
+        b.query_next()->set_value( 3 );
+        CHECK( core.run_once() );
+        CHECK( log.values == 1 );
+        CHECK( log.value == 3 );
+}
+
+// -----------------------------------------------------------------------
+// get_completion_scheduler
+
+template < typename Tag, typename S, typename... Env >
+concept cs_answers =
+    std::invocable< get_completion_scheduler_t< Tag >, env_type< S >, Env const&... >;
+
+/// A scheduler that names no completion scheduler.
+struct cs_silent_sched
+{
+        using scheduler_concept = scheduler_tag;
+
+        int id;
+
+        [[nodiscard]] static auto schedule() noexcept
+        {
+                return just();
+        }
+
+        [[nodiscard]] static forward_progress_guarantee
+        query( get_forward_progress_guarantee_t /*tag*/ ) noexcept
+        {
+                return forward_progress_guarantee::parallel;
+        }
+
+        bool operator==( cs_silent_sched const& ) const noexcept = default;
+};
+
+/// Its values complete on `to`.
+template < typename To >
+struct cs_chain_sched
+{
+        using scheduler_concept = scheduler_tag;
+
+        int id;
+        To  to;
+
+        [[nodiscard]] static auto schedule() noexcept
+        {
+                return just();
+        }
+
+        [[nodiscard]] static forward_progress_guarantee
+        query( get_forward_progress_guarantee_t /*tag*/ ) noexcept
+        {
+                return forward_progress_guarantee::parallel;
+        }
+
+        [[nodiscard]] To query( get_completion_scheduler_t< set_value_t > /*tag*/ ) const noexcept
+        {
+                return to;
+        }
+
+        bool operator==( cs_chain_sched const& ) const noexcept = default;
+};
+
+/// Its values complete on the scheduler with the next lower `id`, down to 0.
+struct cs_countdown_sched : cs_silent_sched
+{
+        [[nodiscard]] cs_countdown_sched
+        query( get_completion_scheduler_t< set_value_t > /*tag*/ ) const noexcept
+        {
+                return { { id == 0 ? 0 : id - 1 } };
+        }
+
+        using cs_silent_sched::query;
+};
+
+TEST_CASE( "get_completion_scheduler - schedule() completes on its scheduler" )
+{
+        task_core core;
+        auto      attrs = get_env( ecor::schedule( core.sched() ) );
+
+        CHECK( get_completion_scheduler< set_value_t >( attrs ) == core.sched() );
+        CHECK( get_completion_scheduler< set_stopped_t >( attrs ) == core.sched() );
+        CHECK( get_completion_scheduler< set_value_t >( attrs, empty_env{} ) == core.sched() );
+        CHECK( get_completion_scheduler< set_value_t >( core.sched() ) == core.sched() );
+        CHECK( get_completion_scheduler< set_stopped_t >( core.sched() ) == core.sched() );
+
+        using sender_t = _schedule_type< task_core_scheduler >;
+        static_assert( !cs_answers< set_error_t, sender_t > );
+}
+
+TEST_CASE( "get_completion_scheduler - a sender that completes at once does so where it started" )
+{
+        task_core            cores[3];
+        re_recv::env_t const env{ cores };
+
+        CHECK(
+            get_completion_scheduler< set_value_t >( get_env( ecor::just( 1 ) ), env ) ==
+            cores[0].sched() );
+        CHECK(
+            get_completion_scheduler< set_value_t >(
+                get_env( ecor::read_env( ecor::get_stop_token ) ), env ) == cores[0].sched() );
+        CHECK(
+            get_completion_scheduler< set_error_t >( get_env( ecor::just_error( 1 ) ), env ) ==
+            cores[0].sched() );
+        CHECK(
+            get_completion_scheduler< set_stopped_t >( get_env( ecor::just_stopped() ), env ) ==
+            cores[0].sched() );
+
+        using just_t = decltype( ecor::just( 1 ) );
+        static_assert( cs_answers< set_value_t, just_t, re_recv::env_t > );
+        static_assert( !cs_answers< set_value_t, just_t > );
+        static_assert( !cs_answers< set_value_t, just_t, empty_env > );
+        static_assert( !cs_answers< set_error_t, just_t, re_recv::env_t > );
+        static_assert( !cs_answers< set_stopped_t, just_t, re_recv::env_t > );
+        static_assert(
+            !cs_answers< set_value_t, decltype( ecor::just_error( 1 ) ), re_recv::env_t > );
+        static_assert(
+            !cs_answers< set_value_t, decltype( ecor::just_stopped() ), re_recv::env_t > );
+}
+
+TEST_CASE( "get_completion_scheduler - not callable where the sender does not know" )
+{
+        static_assert( !cs_answers< set_value_t, wa_source_t::sender_type, re_recv::env_t > );
+        static_assert( !cs_answers<
+                       set_value_t,
+                       decltype( ecor::when_any( ecor::just(), ecor::just() ) ),
+                       re_recv::env_t > );
+        static_assert(
+            !std::
+                invocable< get_completion_scheduler_t< set_value_t >, empty_env, re_recv::env_t > );
+}
+
+TEST_CASE( "get_completion_scheduler - then, as_variant and unstoppable answer as their sender" )
+{
+        task_core            core;
+        task_core            cores[3];
+        re_recv::env_t const env{ cores };
+
+        auto scheduled = ecor::schedule( core.sched() );
+        CHECK( get_completion_scheduler< set_value_t >( get_env( scheduled | ecor::then( [] {
+                                                                 } ) ) ) == core.sched() );
+        CHECK(
+            get_completion_scheduler< set_value_t >( get_env( scheduled | ecor::unstoppable ) ) ==
+            core.sched() );
+        CHECK(
+            get_completion_scheduler< set_value_t >(
+                get_env( ecor::just( 1 ) | ecor::as_variant ), env ) == cores[0].sched() );
+        CHECK(
+            get_completion_scheduler< set_value_t >(
+                get_env( ecor::just( 1 ) | ecor::unstoppable ), env ) == cores[0].sched() );
+}
+
+TEST_CASE( "get_completion_scheduler - continues_on delivers values on its scheduler" )
+{
+        task_core            core;
+        task_core            cores[3];
+        re_recv::env_t const env{ cores };
+
+        auto snd = ecor::just() | ecor::continues_on( core.sched() );
+        CHECK( get_completion_scheduler< set_value_t >( get_env( snd ) ) == core.sched() );
+        CHECK( get_completion_scheduler< set_value_t >( get_env( snd ), env ) == core.sched() );
+        CHECK( get_completion_scheduler< set_value_t >( get_env( std::move( snd ) | ecor::then( [] {
+                                                                 } ) ) ) == core.sched() );
+
+        using on_core_t = decltype( ecor::just() | ecor::continues_on( core.sched() ) );
+        static_assert( !cs_answers< set_error_t, on_core_t, re_recv::env_t > );
+        static_assert( !cs_answers< set_stopped_t, on_core_t, re_recv::env_t > );
+
+        using on_silent_t = decltype( ecor::just() | ecor::continues_on( cs_silent_sched{ 1 } ) );
+        static_assert( cs_answers< set_value_t, on_silent_t, empty_env > );
+        static_assert( !cs_answers< set_value_t, on_silent_t > );
+}
+
+TEST_CASE( "get_completion_scheduler - a scheduler that does not answer is its own, given an env" )
+{
+        CHECK(
+            get_completion_scheduler< set_value_t >( cs_silent_sched{ 1 }, empty_env{} ) ==
+            cs_silent_sched{ 1 } );
+        static_assert(
+            !std::invocable< get_completion_scheduler_t< set_value_t >, cs_silent_sched > );
+}
+
+TEST_CASE( "get_completion_scheduler - follows the answers to a scheduler that is its own" )
+{
+        using inner = cs_chain_sched< cs_silent_sched >;
+        using outer = cs_chain_sched< inner >;
+        outer const sch{ 1, { 2, { 3 } } };
+
+        CHECK( get_completion_scheduler< set_value_t >( sch ) == cs_silent_sched{ 3 } );
+        CHECK(
+            get_completion_scheduler< set_value_t >( sch, empty_env{} ) == cs_silent_sched{ 3 } );
+        CHECK(
+            get_completion_scheduler< set_value_t >( cs_countdown_sched{ { 3 } } ) ==
+            cs_countdown_sched{ { 0 } } );
+}
+
+// -----------------------------------------------------------------------
+// starts_on
+
+TEST_CASE( "starts_on - the sender starts in its turn on the scheduler and completes from there" )
+{
+        task_core   core;
+        wa_source_t a;
+        wa_log      log;
+
+        auto op = ecor::starts_on( core.sched(), a.schedule() ).connect( wa_recv{ &log } );
+        CHECK( core.idle() );
+        op.start();
+        CHECK( a.empty() );
+
+        CHECK( core.run_once() );
+        CHECK( !a.empty() );
+        CHECK( log.calls() == 0 );
+
+        SUBCASE( "a value" )
+        {
+                a.query_next()->set_value( 4 );
+                CHECK( log.values == 1 );
+                CHECK( log.value == 4 );
+        }
+        SUBCASE( "an error" )
+        {
+                a.query_next()->set_error( 5 );
+                CHECK( log.errors == 1 );
+                CHECK( log.error == 5 );
+        }
+        SUBCASE( "a stop" )
+        {
+                a.query_next()->set_stopped();
+                CHECK( log.stops == 1 );
+        }
+        CHECK( log.calls() == 1 );
+        CHECK( core.idle() );
+}
+
+TEST_CASE( "starts_on - a stop requested before its turn, and the sender never starts" )
+{
+        task_core           core;
+        wa_source_t         a;
+        wa_log              log;
+        inplace_stop_source stop;
+
+        auto op = ecor::starts_on( core.sched(), a.schedule() ).connect( wa_recv{ &log, &stop } );
+        op.start();
+        stop.request_stop();
+        CHECK( log.calls() == 0 );
+
+        CHECK( core.run_once() );
+        CHECK( log.stops == 1 );
+        CHECK( log.calls() == 1 );
+        CHECK( a.empty() );
+        CHECK( core.idle() );
+}
+
+TEST_CASE( "starts_on - an error of the scheduling operation, and the sender never starts" )
+{
+        wa_source_t a;
+        wa_log      log;
+
+        auto op = ecor::starts_on( co_failing_sched{ 6 }, a.schedule() ).connect( wa_recv{ &log } );
+        op.start();
+        CHECK( log.errors == 1 );
+        CHECK( log.error == 6 );
+        CHECK( log.calls() == 1 );
+        CHECK( a.empty() );
+}
+
+TEST_CASE( "starts_on - tells the sender where it was started, and nothing else changes" )
+{
+        task_core cores[3];
+        task_core other;
+
+        std::optional< task_core_scheduler > result;
+        re_recv const                        recv{ cores, &result };
+
+        auto start = ecor::starts_on( other.sched(), ecor::read_env( ecor::get_start_scheduler ) )
+                         .connect( recv );
+        start.start();
+        CHECK( other.run_once() );
+        CHECK( result == other.sched() );
+
+        auto sch =
+            ecor::starts_on( other.sched(), ecor::read_env( ecor::get_scheduler ) ).connect( recv );
+        sch.start();
+        CHECK( other.run_once() );
+        CHECK( result == cores[0].sched() );
+}
+
+struct so_token_recv
+{
+        using receiver_concept = receiver_t;
+
+        inplace_stop_token  token;
+        inplace_stop_token* result;
+
+        void set_value( inplace_stop_token t ) noexcept
+        {
+                *result = t;
+        }
+
+        void set_stopped() noexcept
+        {
+        }
+
+        [[nodiscard]] stop_token_env< inplace_stop_token > get_env() const noexcept
+        {
+                return { token };
+        }
+};
+
+TEST_CASE( "starts_on - the sender sees the receiver's stop token" )
+{
+        task_core           core;
+        inplace_stop_source stop;
+        inplace_stop_token  result;
+
+        auto op = ecor::starts_on( core.sched(), ecor::read_env( ecor::get_stop_token ) )
+                      .connect( so_token_recv{ stop.get_token(), &result } );
+        op.start();
+        CHECK( core.run_once() );
+        CHECK( result == stop.get_token() );
+}
+
+TEST_CASE( "starts_on - the inner one of two decides where the sender starts" )
+{
+        task_core cores[3];
+        task_core outer;
+        task_core inner;
+
+        std::optional< task_core_scheduler > result;
+
+        auto op =
+            ecor::starts_on(
+                outer.sched(),
+                ecor::starts_on( inner.sched(), ecor::read_env( ecor::get_start_scheduler ) ) )
+                .connect( re_recv{ cores, &result } );
+        op.start();
+        CHECK( inner.idle() );
+        CHECK( outer.run_once() );
+        CHECK( !result );
+        CHECK( inner.run_once() );
+        CHECK( result == inner.sched() );
+        CHECK( outer.idle() );
+}
+
+TEST_CASE( "starts_on - completion signatures" )
+{
+        using stop_env = stop_token_env< inplace_stop_token >;
+        using just_t =
+            decltype( ecor::starts_on( std::declval< task_core_scheduler >(), ecor::just( 1 ) ) );
+        using fail_t = decltype( ecor::starts_on( co_failing_sched{ 1 }, ecor::just( 1 ) ) );
+        using read_t = decltype( ecor::starts_on(
+            std::declval< task_core_scheduler >(), ecor::read_env( ecor::get_start_scheduler ) ) );
+
+        static_assert( std::same_as<
+                       _sender_completions_t< just_t, empty_env >,
+                       completion_signatures< set_value_t( int ) > > );
+        static_assert( std::same_as<
+                       _sender_completions_t< just_t, stop_env >,
+                       completion_signatures< set_value_t( int ), set_stopped_t() > > );
+        static_assert( std::same_as<
+                       _sender_completions_t< fail_t, empty_env >,
+                       completion_signatures< set_value_t( int ), set_error_t( int ) > > );
+        static_assert( std::same_as<
+                       _sender_completions_t< read_t, empty_env >,
+                       completion_signatures< set_value_t( task_core_scheduler ) > > );
+        static_assert( !std::invocable< starts_on_t, int, decltype( ecor::just() ) > );
+        static_assert( !std::invocable< starts_on_t, task_core_scheduler, int > );
+}
+
+TEST_CASE( "starts_on - the operation may be destroyed at any time before it completes" )
+{
+        task_core   core;
+        wa_source_t a;
+        wa_log      log;
+        {
+                auto op = ecor::starts_on( core.sched(), a.schedule() ).connect( wa_recv{ &log } );
+                SUBCASE( "before its start" )
+                {
+                }
+                SUBCASE( "before its turn" )
+                {
+                        op.start();
+                }
+                SUBCASE( "while the sender runs" )
+                {
+                        op.start();
+                        CHECK( core.run_once() );
+                        CHECK( !a.empty() );
+                }
+        }
+        CHECK( core.idle() );
+        CHECK( a.empty() );
+        CHECK( log.calls() == 0 );
+}
+
+TEST_CASE( "starts_on - the receiver may destroy the operation in its completion" )
+{
+        task_core                  core;
+        wa_source_t                a;
+        inplace_stop_source        stop;
+        std::vector< std::string > log;
+        op_slot                    slot;
+        std::string                expected;
+
+        SUBCASE( "of the sender" )
+        {
+                auto& op = slot.emplace_from( [&] {
+                        return ecor::starts_on( core.sched(), a.schedule() )
+                            .connect( self_destroying_recv{ &log, &slot, stop.get_token() } );
+                } );
+                op.start();
+                SUBCASE( "a value" )
+                {
+                        CHECK( core.run_once() );
+                        a.query_next()->set_value( 1 );
+                        expected = "value";
+                }
+                SUBCASE( "an error" )
+                {
+                        CHECK( core.run_once() );
+                        a.query_next()->set_error( 1 );
+                        expected = "error";
+                }
+                SUBCASE( "a stop" )
+                {
+                        CHECK( core.run_once() );
+                        a.query_next()->set_stopped();
+                        expected = "stopped";
+                }
+                SUBCASE( "a stop before its turn" )
+                {
+                        stop.request_stop();
+                        CHECK( core.run_once() );
+                        expected = "stopped";
+                }
+        }
+        SUBCASE( "of a sender that completes at once" )
+        {
+                auto& op = slot.emplace_from( [&] {
+                        return ecor::starts_on( core.sched(), ecor::just( 1 ) )
+                            .connect( self_destroying_recv{ &log, &slot } );
+                } );
+                op.start();
+                CHECK( core.run_once() );
+                expected = "value";
+        }
+        SUBCASE( "of the scheduling operation, with an error" )
+        {
+                auto& op = slot.emplace_from( [&] {
+                        return ecor::starts_on( co_failing_sched{ 1 }, a.schedule() )
+                            .connect( self_destroying_recv{ &log, &slot } );
+                } );
+                op.start();
+                expected = "error";
+        }
+        CHECK( log == std::vector< std::string >{ expected } );
+        CHECK( slot.untouched() );
+}
+
+TEST_CASE_TEMPLATE(
+    "starts_on - a task's body runs on its own core",
+    CFG,
+    task_default_cfg,
+    _owning_cfg )
+{
+        poison_mem                 mem;
+        task_ctx                   ctx{ mem };
+        task_core                  other;
+        std::vector< std::string > log;
+        op_slot                    slot;
+
+        auto& op = slot.emplace_from( [&] {
+                return ecor::starts_on( other.sched(), tc_returns_int< CFG >( ctx, log ) )
+                    .connect( self_destroying_recv{ &log, &slot } );
+        } );
+        op.start();
+        CHECK( ctx.core.idle() );
+        CHECK( other.run_once() );
+        CHECK( log.empty() );
+        CHECK( other.idle() );
+
+        CHECK( ctx.core.run_once() );
+        CHECK( log == std::vector< std::string >{ "local", "value" } );
+        CHECK( mem.all_freed() );
+        CHECK( mem.freed_untouched() );
+        CHECK( slot.untouched() );
+}
+
+static task< void > so_task( task_ctx& /*ctx*/, task_core& other, std::vector< int >& log )
+{
+        log.push_back( 1 );
+        co_await ecor::starts_on( other.sched(), ecor::just( 2 ) | ecor::then( [&log]( int v ) {
+                                                         log.push_back( v );
+                                                 } ) );
+        log.push_back( 3 );
+}
+
+TEST_CASE( "starts_on - a task that awaits it resumes on its own core" )
+{
+        nd_mem             mem;
+        task_ctx           ctx{ mem };
+        task_core          other;
+        std::vector< int > log;
+
+        auto op = so_task( ctx, other, log ).connect( _dummy_receiver{} );
+        op.start();
+        CHECK( ctx.core.run_once() );
+        CHECK( log == std::vector< int >{ 1 } );
+        CHECK( ctx.core.idle() );
+
+        CHECK( other.run_once() );
+        CHECK( log == std::vector< int >{ 1, 2 } );
+
+        CHECK( ctx.core.run_once() );
+        CHECK( log == std::vector< int >{ 1, 2, 3 } );
+        CHECK( other.idle() );
+}
+
+// -----------------------------------------------------------------------
+// on
+
+struct on_env
+{
+        task_core*         home;
+        inplace_stop_token token{};
+
+        [[nodiscard]] task_core_scheduler query( get_scheduler_t /*tag*/ ) const noexcept
+        {
+                return home->sched();
+        }
+
+        [[nodiscard]] task_core_scheduler query( get_start_scheduler_t /*tag*/ ) const noexcept
+        {
+                return home->sched();
+        }
+
+        [[nodiscard]] inplace_stop_token query( get_stop_token_t /*tag*/ ) const noexcept
+        {
+                return token;
+        }
+};
+
+/// Started on `home`.
+struct on_recv : wa_recv
+{
+        task_core* home;
+
+        [[nodiscard]] on_env get_env() const noexcept
+        {
+                return { home, stop ? stop->get_token() : inplace_stop_token{} };
+        }
+};
+
+struct on_self_destroying_recv : self_destroying_recv
+{
+        task_core* home;
+
+        [[nodiscard]] on_env get_env() const noexcept
+        {
+                return { home, token };
+        }
+};
+
+TEST_CASE( "on - starts the sender on the scheduler and completes where it was started" )
+{
+        task_core   home;
+        task_core   other;
+        wa_source_t a;
+        wa_log      log;
+
+        auto op = ecor::on( other.sched(), a.schedule() ).connect( on_recv{ { &log }, &home } );
+        op.start();
+        CHECK( home.idle() );
+        CHECK( a.empty() );
+        CHECK( other.run_once() );
+        CHECK( !a.empty() );
+
+        SUBCASE( "a value" )
+        {
+                a.query_next()->set_value( 4 );
+                CHECK( log.calls() == 0 );
+                CHECK( home.run_once() );
+                CHECK( log.values == 1 );
+                CHECK( log.value == 4 );
+        }
+        SUBCASE( "an error" )
+        {
+                a.query_next()->set_error( 5 );
+                CHECK( log.calls() == 0 );
+                CHECK( home.run_once() );
+                CHECK( log.errors == 1 );
+                CHECK( log.error == 5 );
+        }
+        SUBCASE( "a stop" )
+        {
+                a.query_next()->set_stopped();
+                CHECK( log.calls() == 0 );
+                CHECK( home.run_once() );
+                CHECK( log.stops == 1 );
+        }
+        CHECK( log.calls() == 1 );
+        CHECK( home.idle() );
+        CHECK( other.idle() );
+}
+
+TEST_CASE( "on - a stop on the way there or back completes it stopped, where it was started" )
+{
+        task_core           home;
+        task_core           other;
+        wa_source_t         a;
+        wa_log              log;
+        inplace_stop_source stop;
+
+        auto op =
+            ecor::on( other.sched(), a.schedule() ).connect( on_recv{ { &log, &stop }, &home } );
+        op.start();
+        SUBCASE( "there" )
+        {
+                stop.request_stop();
+                CHECK( other.run_once() );
+                CHECK( a.empty() );
+        }
+        SUBCASE( "back" )
+        {
+                CHECK( other.run_once() );
+                a.query_next()->set_value( 1 );
+                stop.request_stop();
+        }
+        CHECK( log.calls() == 0 );
+        CHECK( home.run_once() );
+        CHECK( log.stops == 1 );
+        CHECK( log.calls() == 1 );
+}
+
+TEST_CASE( "on - an inner one returns to the scheduler of the outer one" )
+{
+        task_core          home;
+        task_core          outer;
+        task_core          inner;
+        std::vector< int > order;
+        wa_log             log;
+
+        auto op = ecor::on(
+                      outer.sched(),
+                      ecor::on( inner.sched(), ecor::just( 1 ) | ecor::then( [&order]( int v ) {
+                                                       order.push_back( 1 );
+                                                       return v;
+                                               } ) ) |
+                          ecor::then( [&order]( int v ) {
+                                  order.push_back( 2 );
+                                  return v;
+                          } ) )
+                      .connect( on_recv{ { &log }, &home } );
+        op.start();
+        CHECK( outer.run_once() );
+        CHECK( order.empty() );
+        CHECK( inner.run_once() );
+        CHECK( order == std::vector< int >{ 1 } );
+        CHECK( home.idle() );
+        CHECK( outer.run_once() );
+        CHECK( order == std::vector< int >{ 1, 2 } );
+        CHECK( log.calls() == 0 );
+        CHECK( home.run_once() );
+        CHECK( log.values == 1 );
+        CHECK( home.idle() );
+        CHECK( outer.idle() );
+        CHECK( inner.idle() );
+}
+
+TEST_CASE(
+    "on - with a closure runs it on the scheduler and returns to where the sender completed" )
+{
+        task_core          home;
+        task_core          first;
+        task_core          other;
+        std::vector< int > order;
+        wa_log             log;
+
+        auto op = ( ecor::schedule( first.sched() ) | ecor::then( [&order] {
+                            order.push_back( 1 );
+                    } ) |
+                    ecor::on( other.sched(), ecor::then( [&order] {
+                                      order.push_back( 2 );
+                                      return 7;
+                              } ) ) )
+                      .connect( on_recv{ { &log }, &home } );
+        op.start();
+        CHECK( first.run_once() );
+        CHECK( order == std::vector< int >{ 1 } );
+        CHECK( first.idle() );
+        CHECK( other.run_once() );
+        CHECK( order == std::vector< int >{ 1, 2 } );
+        CHECK( log.calls() == 0 );
+        CHECK( home.idle() );
+        CHECK( first.run_once() );
+        CHECK( log.values == 1 );
+        CHECK( log.value == 7 );
+}
+
+TEST_CASE( "on - with a closure after a sender that completes at once returns to its start" )
+{
+        task_core home;
+        task_core other;
+        wa_log    log;
+
+        auto op = ecor::on( ecor::just( 3 ), other.sched(), ecor::then( []( int v ) {
+                                    return v + 1;
+                            } ) )
+                      .connect( on_recv{ { &log }, &home } );
+        op.start();
+        CHECK( home.idle() );
+        CHECK( other.run_once() );
+        CHECK( log.calls() == 0 );
+        CHECK( home.run_once() );
+        CHECK( log.values == 1 );
+        CHECK( log.value == 4 );
+}
+
+TEST_CASE( "on - completion signatures and completion scheduler" )
+{
+        task_core home;
+        task_core other;
+
+        auto snd     = ecor::on( other.sched(), ecor::just( 1 ) );
+        using snd_t  = decltype( snd );
+        auto pass    = ecor::as_variant;
+        auto call    = ecor::on( ecor::just( 1 ), other.sched(), pass );
+        auto pipe    = ecor::just( 1 ) | ecor::on( other.sched(), pass );
+        using home_t = re_recv::env_t;
+
+        static_assert( std::same_as< decltype( call ), decltype( pipe ) > );
+        static_assert( std::same_as<
+                       _sender_completions_t< snd_t, home_t >,
+                       completion_signatures< set_value_t( int ) > > );
+        static_assert( std::same_as<
+                       _sender_completions_t< snd_t, on_env >,
+                       completion_signatures< set_value_t( int ), set_stopped_t() > > );
+        static_assert( std::same_as<
+                       _sender_completions_t< decltype( call ), home_t >,
+                       completion_signatures< set_value_t( std::variant< int > ) > > );
+        static_assert( !cs_answers< set_value_t, snd_t > );
+        static_assert( !cs_answers< set_value_t, snd_t, empty_env > );
+        static_assert( !std::invocable< on_t, task_core_scheduler, int > );
+        static_assert( !std::invocable< on_t, int, decltype( ecor::just() ) > );
+
+        on_env const env{ &home };
+        CHECK( get_completion_scheduler< set_value_t >( get_env( snd ), env ) == home.sched() );
+        CHECK( get_completion_scheduler< set_value_t >( get_env( call ), env ) == home.sched() );
+}
+
+TEST_CASE( "on - the operation may be destroyed at any time before it completes" )
+{
+        task_core   home;
+        task_core   other;
+        wa_source_t a;
+        wa_log      log;
+        {
+                auto op =
+                    ecor::on( other.sched(), a.schedule() ).connect( on_recv{ { &log }, &home } );
+                SUBCASE( "before its start" )
+                {
+                }
+                SUBCASE( "on the way there" )
+                {
+                        op.start();
+                        CHECK( !other.idle() );
+                }
+                SUBCASE( "while the sender runs" )
+                {
+                        op.start();
+                        CHECK( other.run_once() );
+                        CHECK( !a.empty() );
+                }
+                SUBCASE( "on the way back" )
+                {
+                        op.start();
+                        CHECK( other.run_once() );
+                        a.query_next()->set_value( 1 );
+                        CHECK( !home.idle() );
+                }
+        }
+        CHECK( home.idle() );
+        CHECK( other.idle() );
+        CHECK( a.empty() );
+        CHECK( log.calls() == 0 );
+}
+
+TEST_CASE( "on - the receiver may destroy the operation in its completion" )
+{
+        task_core                  home;
+        task_core                  other;
+        wa_source_t                a;
+        inplace_stop_source        stop;
+        std::vector< std::string > log;
+        op_slot                    slot;
+        std::string                expected;
+        on_self_destroying_recv    recv{ { &log, &slot, stop.get_token() }, &home };
+
+        SUBCASE( "on( sch, s )" )
+        {
+                slot.emplace_from( [&] {
+                            return ecor::on( other.sched(), a.schedule() ).connect( recv );
+                    } )
+                    .start();
+                SUBCASE( "a value" )
+                {
+                        CHECK( other.run_once() );
+                        a.query_next()->set_value( 1 );
+                        expected = "value";
+                }
+                SUBCASE( "an error" )
+                {
+                        CHECK( other.run_once() );
+                        a.query_next()->set_error( 1 );
+                        expected = "error";
+                }
+                SUBCASE( "a stop on the way there" )
+                {
+                        stop.request_stop();
+                        CHECK( other.run_once() );
+                        expected = "stopped";
+                }
+                SUBCASE( "a stop on the way back" )
+                {
+                        CHECK( other.run_once() );
+                        a.query_next()->set_value( 1 );
+                        stop.request_stop();
+                        expected = "stopped";
+                }
+        }
+        SUBCASE( "on( s, sch, closure )" )
+        {
+                slot.emplace_from( [&] {
+                            return ecor::on( ecor::just(), other.sched(), ecor::then( [] {} ) )
+                                .connect( recv );
+                    } )
+                    .start();
+                SUBCASE( "a value" )
+                {
+                        CHECK( other.run_once() );
+                        expected = "value";
+                }
+                SUBCASE( "a stop on the way there" )
+                {
+                        stop.request_stop();
+                        CHECK( other.run_once() );
+                        expected = "stopped";
+                }
+                SUBCASE( "a stop on the way back" )
+                {
+                        CHECK( other.run_once() );
+                        stop.request_stop();
+                        expected = "stopped";
+                }
+        }
+        SUBCASE( "on( s, sch, closure ), with an error of the closure's sender" )
+        {
+                slot.emplace_from( [&] {
+                            return ecor::on( ecor::just(), other.sched(), ecor::let_value( [] {
+                                                     return ecor::just_error( 1 );
+                                             } ) )
+                                .connect( recv );
+                    } )
+                    .start();
+                CHECK( other.run_once() );
+                expected = "error";
+        }
+        CHECK( log.empty() );
+        CHECK( home.run_once() );
+        CHECK( log == std::vector< std::string >{ expected } );
+        CHECK( slot.untouched() );
+        CHECK( home.idle() );
+}
+
+TEST_CASE_TEMPLATE(
+    "on - after a task that finishes with co_return",
+    CFG,
+    task_default_cfg,
+    _owning_cfg )
+{
+        poison_mem                 mem;
+        task_ctx                   ctx{ mem };
+        task_core                  home;
+        task_core                  other;
+        std::vector< std::string > log;
+        op_slot                    slot;
+
+        slot.emplace_from( [&] {
+                    return ecor::on( other.sched(), tc_returns_int< CFG >( ctx, log ) )
+                        .connect( on_self_destroying_recv{ { &log, &slot }, &home } );
+            } )
+            .start();
+        CHECK( other.run_once() );
+        CHECK( ctx.core.run_once() );
+        CHECK( log == std::vector< std::string >{ "local" } );
+        CHECK( mem.all_freed() );
+        CHECK( home.run_once() );
+        CHECK( log == std::vector< std::string >{ "local", "value" } );
+        CHECK( mem.freed_untouched() );
+        CHECK( slot.untouched() );
+}
+
+template < typename CFG >
+static task< void, CFG > on_task( task_ctx& /*ctx*/, task_core& other, std::vector< int >& log )
+{
+        log.push_back( co_await ecor::on( other.sched(), ecor::just( 1 ) ) );
+        log.push_back(
+            co_await ( ecor::just( 2 ) | ecor::on( other.sched(), ecor::then( []( int v ) {
+                                                           return v + 1;
+                                                   } ) ) ) );
+}
+
+TEST_CASE_TEMPLATE(
+    "on - awaited in a task, returns to the task's core",
+    CFG,
+    task_default_cfg,
+    _owning_cfg )
+{
+        nd_mem             mem;
+        task_ctx           ctx{ mem };
+        task_core          other;
+        std::vector< int > log;
+
+        auto op = on_task< CFG >( ctx, other, log ).connect( _dummy_receiver{} );
+        op.start();
+        CHECK( ctx.core.run_once() );
+        CHECK( ctx.core.idle() );
+        CHECK( other.run_once() );
+        CHECK( ctx.core.run_once() );
+        CHECK( log.empty() );
+
+        CHECK( ctx.core.run_once() );
+        CHECK( log == std::vector< int >{ 1 } );
+        CHECK( ctx.core.idle() );
+        CHECK( other.run_once() );
+        CHECK( ctx.core.run_once() );
+        CHECK( log == std::vector< int >{ 1 } );
+
+        CHECK( ctx.core.run_once() );
+        CHECK( log == std::vector< int >{ 1, 3 } );
+        CHECK( other.idle() );
+        CHECK( ctx.core.idle() );
+}
+
+// -----------------------------------------------------------------------
+// affine and inline_scheduler
+
+TEST_CASE( "affine - every completion comes where it was started, whatever stop is requested" )
+{
+        task_core           home;
+        wa_source_t         a;
+        wa_log              log;
+        inplace_stop_source stop;
+
+        auto op = ( a.schedule() | ecor::affine ).connect( on_recv{ { &log, &stop }, &home } );
+        op.start();
+        CHECK( home.idle() );
+        CHECK( !a.empty() );
+
+        SUBCASE( "a value" )
+        {
+                a.query_next()->set_value( 4 );
+                CHECK( log.calls() == 0 );
+                CHECK( home.run_once() );
+                CHECK( log.values == 1 );
+                CHECK( log.value == 4 );
+        }
+        SUBCASE( "a value, and a stop before its turn" )
+        {
+                a.query_next()->set_value( 4 );
+                stop.request_stop();
+                CHECK( log.calls() == 0 );
+                CHECK( home.run_once() );
+                CHECK( log.values == 1 );
+                CHECK( log.value == 4 );
+        }
+        SUBCASE( "an error" )
+        {
+                a.query_next()->set_error( 5 );
+                CHECK( log.calls() == 0 );
+                CHECK( home.run_once() );
+                CHECK( log.errors == 1 );
+                CHECK( log.error == 5 );
+        }
+        SUBCASE( "a stop" )
+        {
+                a.query_next()->set_stopped();
+                CHECK( log.calls() == 0 );
+                CHECK( home.run_once() );
+                CHECK( log.stops == 1 );
+        }
+        CHECK( log.calls() == 1 );
+        CHECK( home.idle() );
+}
+
+TEST_CASE( "affine - returns to the scheduler it was started on, not to the one for new work" )
+{
+        task_core                            cores[3];
+        task_core                            other;
+        std::optional< task_core_scheduler > result;
+
+        auto op = ( ecor::schedule( other.sched() ) | ecor::then( [&other] {
+                            return other.sched();
+                    } ) |
+                    ecor::affine )
+                      .connect( re_recv{ cores, &result } );
+        op.start();
+        CHECK( other.run_once() );
+        CHECK( !result );
+        CHECK( cores[0].idle() );
+        CHECK( cores[1].run_once() );
+        CHECK( result == other.sched() );
+}
+
+/// Only a non-const object of it can schedule.
+struct af_mutable_sched
+{
+        using scheduler_concept = scheduler_tag;
+
+        [[nodiscard]] _just_value<> schedule() noexcept
+        {
+                return {};
+        }
+
+        [[nodiscard]] static forward_progress_guarantee
+        query( get_forward_progress_guarantee_t /*tag*/ ) noexcept
+        {
+                return forward_progress_guarantee::weakly_parallel;
+        }
+
+        bool operator==( af_mutable_sched const& ) const noexcept = default;
+};
+
+struct af_mutable_recv : wa_recv
+{
+        struct env_t
+        {
+                [[nodiscard]] af_mutable_sched query( get_start_scheduler_t /*tag*/ ) const noexcept
+                {
+                        return {};
+                }
+        };
+
+        [[nodiscard]] static env_t get_env() noexcept
+        {
+                return {};
+        }
+};
+
+TEST_CASE( "affine - with a scheduler whose schedule() is not const" )
+{
+        static_assert( scheduler< af_mutable_sched > );
+        wa_source_t a;
+        wa_log      log;
+
+        auto op = ( a.schedule() | ecor::affine ).connect( af_mutable_recv{ { &log } } );
+        op.start();
+        a.query_next()->set_value( 2 );
+        CHECK( log.values == 1 );
+        CHECK( log.value == 2 );
+}
+
+TEST_CASE( "affine - senders that complete at once stay as they are" )
+{
+        static_assert( std::same_as<
+                       decltype( ecor::just( 1 ) | ecor::affine ),
+                       decltype( ecor::just( 1 ) ) > );
+        static_assert( std::same_as<
+                       decltype( ecor::affine( ecor::just_error( 1 ) ) ),
+                       decltype( ecor::just_error( 1 ) ) > );
+        static_assert( std::same_as<
+                       decltype( ecor::affine( ecor::just_stopped() ) ),
+                       decltype( ecor::just_stopped() ) > );
+        static_assert( std::same_as<
+                       decltype( ecor::affine( ecor::read_env( ecor::get_scheduler ) ) ),
+                       decltype( ecor::read_env( ecor::get_scheduler ) ) > );
+
+        std::unique_ptr< int > got;
+
+        auto op = ( ecor::just( std::make_unique< int >( 4 ) ) | ecor::affine )
+                      .connect( lt_ptr_recv{ &got } );
+        op.start();
+        REQUIRE( got );
+        CHECK( *got == 4 );
+}
+
+TEST_CASE( "affine - completion signatures and completion scheduler" )
+{
+        task_core home;
+        task_core other;
+
+        auto snd    = ecor::schedule( other.sched() ) | ecor::affine;
+        using snd_t = decltype( snd );
+        using err_t = decltype( std::declval< wa_source_t& >().schedule() | ecor::affine );
+
+        static_assert( std::same_as<
+                       _sender_completions_t< snd_t, re_recv::env_t >,
+                       completion_signatures< set_value_t() > > );
+        static_assert( std::same_as<
+                       _sender_completions_t< snd_t, on_env >,
+                       completion_signatures< set_value_t(), set_stopped_t() > > );
+        static_assert( std::same_as<
+                       _sender_completions_t< err_t, re_recv::env_t >,
+                       _decay_sigs_t< wa_source_t::sender_type::completion_signatures > > );
+        static_assert( !std::invocable< affine_t, int > );
+
+        on_env const env{ &home };
+        CHECK( get_completion_scheduler< set_value_t >( get_env( snd ), env ) == home.sched() );
+}
+
+TEST_CASE( "affine - the receiver may destroy the operation in its completion" )
+{
+        task_core                  home;
+        wa_source_t                a;
+        inplace_stop_source        stop;
+        std::vector< std::string > log;
+        op_slot                    slot;
+        std::string                expected;
+
+        slot.emplace_from( [&] {
+                    return ( a.schedule() | ecor::affine )
+                        .connect(
+                            on_self_destroying_recv{ { &log, &slot, stop.get_token() }, &home } );
+            } )
+            .start();
+        SUBCASE( "a value" )
+        {
+                a.query_next()->set_value( 1 );
+                stop.request_stop();
+                expected = "value";
+        }
+        SUBCASE( "an error" )
+        {
+                a.query_next()->set_error( 1 );
+                expected = "error";
+        }
+        SUBCASE( "a stop" )
+        {
+                a.query_next()->set_stopped();
+                expected = "stopped";
+        }
+        CHECK( log.empty() );
+        CHECK( home.run_once() );
+        CHECK( log == std::vector< std::string >{ expected } );
+        CHECK( slot.untouched() );
+}
+
+TEST_CASE( "affine - the operation may be destroyed while it waits for its turn" )
+{
+        task_core   home;
+        wa_source_t a;
+        wa_log      log;
+        {
+                auto op = ( a.schedule() | ecor::affine ).connect( on_recv{ { &log }, &home } );
+                op.start();
+                a.query_next()->set_value( 1 );
+                CHECK( !home.idle() );
+        }
+        CHECK( home.idle() );
+        CHECK( log.calls() == 0 );
+}
+
+TEST_CASE_TEMPLATE(
+    "affine - after a task that runs on another core",
+    CFG,
+    task_default_cfg,
+    _owning_cfg )
+{
+        poison_mem                 mem;
+        task_ctx                   ctx{ mem };
+        task_core                  home;
+        std::vector< std::string > log;
+        op_slot                    slot;
+
+        slot.emplace_from( [&] {
+                    return ( tc_returns_int< CFG >( ctx, log ) | ecor::affine )
+                        .connect( on_self_destroying_recv{ { &log, &slot }, &home } );
+            } )
+            .start();
+        CHECK( ctx.core.run_once() );
+        CHECK( log == std::vector< std::string >{ "local" } );
+        CHECK( mem.all_freed() );
+        CHECK( home.run_once() );
+        CHECK( log == std::vector< std::string >{ "local", "value" } );
+        CHECK( mem.freed_untouched() );
+        CHECK( slot.untouched() );
+}
+
+TEST_CASE( "inline_scheduler - completes inside start(), where the receiver is" )
+{
+        static_assert( scheduler< inline_scheduler > );
+        static_assert( std::is_empty_v< inline_scheduler > );
+        static_assert( std::same_as<
+                       _sender_completions_t< _schedule_type< inline_scheduler >, on_env >,
+                       completion_signatures< set_value_t() > > );
+        CHECK( inline_scheduler{} == inline_scheduler{} );
+
+        int  values = 0;
+        auto op     = ecor::schedule( inline_scheduler{} ).connect( sched_recv{ &values } );
+        CHECK( values == 0 );
+        op.start();
+        CHECK( values == 1 );
+
+        task_core    home;
+        on_env const env{ &home };
+        auto         attrs = get_env( ecor::schedule( inline_scheduler{} ) );
+        CHECK( get_completion_scheduler< set_value_t >( attrs, env ) == home.sched() );
+        CHECK( get_completion_scheduler< set_value_t >( inline_scheduler{}, env ) == home.sched() );
+        CHECK(
+            get_completion_scheduler< set_value_t >( inline_scheduler{}, empty_env{} ) ==
+            inline_scheduler{} );
+}
+
+TEST_CASE( "inline_scheduler - continues_on, starts_on and on add no wait" )
+{
+        wa_log    log;
+        task_core home;
+
+        auto cont = ( ecor::just( 1 ) | ecor::continues_on( inline_scheduler{} ) )
+                        .connect( wa_recv{ &log } );
+        cont.start();
+        CHECK( log.values == 1 );
+
+        auto starts =
+            ecor::starts_on( inline_scheduler{}, ecor::just( 2 ) ).connect( wa_recv{ &log } );
+        starts.start();
+        CHECK( log.values == 2 );
+
+        auto on =
+            ecor::on( inline_scheduler{}, ecor::just( 3 ) ).connect( on_recv{ { &log }, &home } );
+        on.start();
+        CHECK( log.values == 2 );
+        CHECK( home.run_once() );
+        CHECK( log.values == 3 );
+}
 
 // -----------------------------------------------------------------------
 // Concept tests: sender, receiver, receiver_for, receiver_for_sigs
@@ -16544,6 +18543,54 @@ TEST_CASE( "async_arena - destroy as plain sender" )
         auto op   = arena.async_destroy().connect( _done_receiver{ &done } );
         op.start();
         ctx.core.run_once();
+        CHECK( done );
+}
+
+namespace async_arena_test
+{
+        /// Its cleanup stores the scheduler that `Query` finds in the arena's environment.
+        template < typename Query >
+        struct scheduler_obj
+        {
+                std::optional< task_core_scheduler >* result;
+
+                auto async_destroy( task_ctx& /*ctx*/ )
+                {
+                        return ecor::read_env( Query{} ) |
+                               ecor::then( [r = result]( task_core_scheduler sch ) noexcept {
+                                       *r = sch;
+                               } );
+                }
+        };
+}  // namespace async_arena_test
+
+TEST_CASE_TEMPLATE(
+    "async_arena - tells a cleanup which scheduler it runs on",
+    Query,
+    get_scheduler_t,
+    get_start_scheduler_t,
+    get_delegation_scheduler_t )
+{
+        using namespace async_arena_test;
+
+        nd_mem                               mem;
+        task_ctx                             ctx{ mem };
+        std::optional< task_core_scheduler > result;
+
+        async_arena< task_ctx, nd_mem > arena( ctx, mem );
+        arena.make< scheduler_obj< Query > >( &result ).reset();
+        CHECK( !result );
+
+        CHECK( ctx.core.run_once() );  // the cleanup starts and completes
+        CHECK( result == ctx.core.sched() );
+
+        CHECK( ctx.core.run_once() );  // the object is freed
+        CHECK( mem.live == 0 );
+
+        bool done = false;
+        auto op   = arena.async_destroy().connect( _done_receiver{ &done } );
+        op.start();
+        CHECK( ctx.core.run_once() );
         CHECK( done );
 }
 

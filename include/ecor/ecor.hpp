@@ -480,6 +480,50 @@ struct empty_env
 {
 };
 
+template < typename T >
+struct _any_type : std::true_type
+{
+};
+
+/// Base of the query object `Tag`: a call with `o` returns `o.query( Tag )`, with `o` const. Not
+/// callable with an object that does not answer the query. An answer that may throw, or whose type
+/// `T` has a false `Answer< T >`, does not compile.
+template < typename Tag, template < typename > typename Answer = _any_type >
+struct _query_object
+{
+        template < typename T >
+                requires requires( T const& o, Tag tag ) { o.query( tag ); }
+        decltype( auto ) operator()( T const& o ) const noexcept
+        {
+                static_assert( noexcept( o.query( Tag{} ) ), "The query must not throw" );
+                static_assert(
+                    Answer< decltype( o.query( Tag{} ) ) >::value,
+                    "The answer to the query has a wrong type" );
+                return o.query( Tag{} );
+        }
+};
+
+template < typename Q, typename Tag, typename... Args >
+concept _has_query =
+    requires( Q const& q, Tag tag, Args const&... args ) { q.query( tag, args... ); };
+
+template < typename Q, typename Tag, typename... Args >
+concept _try_queryable = _has_query< Q, Tag, Args... > || _has_query< Q, Tag >;
+
+/// `q.query( tag, args... )`, or `q.query( tag )` if `q` does not take the arguments.
+template < typename Q, typename Tag, typename... Args >
+        requires( _try_queryable< Q, Tag, Args... > )
+decltype( auto ) _try_query( Q const& q, Tag tag, Args const&... args ) noexcept
+{
+        if constexpr ( _has_query< Q, Tag, Args... > ) {
+                static_assert( noexcept( q.query( tag, args... ) ), "The query must not throw" );
+                return q.query( tag, args... );
+        } else {
+                static_assert( noexcept( q.query( tag ) ), "The query must not throw" );
+                return q.query( tag );
+        }
+}
+
 /// Data type representing nothing, used instead of `void` in contexts where a type is required but
 /// no data is needed.
 struct unit
@@ -2360,33 +2404,6 @@ struct stop_token_env
         }
 };
 
-/// The stop source of something that can be stopped, and the environment it hands down, whose
-/// stop token is the source's. With `Stoppable` false it holds nothing and hands down an empty
-/// environment.
-template < bool Stoppable >
-struct _stop_source_env
-{
-        using env_type = stop_token_env< inplace_stop_token >;
-
-        [[nodiscard]] env_type _env_of() const noexcept
-        {
-                return { _stop_src.get_token() };
-        }
-
-        inplace_stop_source _stop_src;
-};
-
-template <>
-struct _stop_source_env< false >
-{
-        using env_type = empty_env;
-
-        [[nodiscard]] static env_type _env_of() noexcept
-        {
-                return {};
-        }
-};
-
 /// ------------------------------------------------------------------------------
 
 /// List node that links itself into `list`, which must still exist when `_link()` is called.
@@ -3034,6 +3051,150 @@ private:
 // ------------------------------------------------------------------------------
 
 
+/// Scheduler concept tag, used for marking types as schedulers.
+struct scheduler_tag
+{
+};
+
+struct _schedule_t
+{
+        template < typename Sch >
+                requires requires( Sch&& sch ) {
+                        { ( (Sch&&) sch ).schedule() } -> sender;
+                }
+        ECOR_FORCE_INLINE auto operator()( Sch&& sch ) const
+            noexcept( noexcept( ( (Sch&&) sch ).schedule() ) )
+        {
+                return ( (Sch&&) sch ).schedule();
+        }
+};
+/// P2300's `schedule`: a sender that completes with `set_value()` on the execution resource of the
+/// scheduler `sch`.
+///
+/// Usage: `ecor::schedule( ctx.core.sched() ) | ecor::then( [] { step(); } )`
+inline constexpr _schedule_t schedule{};
+
+/// The forward progress guarantee of the execution agents a scheduler creates, [intro.progress].
+enum class forward_progress_guarantee
+{
+        /// An agent eventually makes progress, whatever the other agents do.
+        concurrent,
+        /// As `concurrent`, but only once the agent has executed its first step.
+        parallel,
+        /// An agent may never make progress: it must not block waiting for another one.
+        weakly_parallel
+};
+
+struct get_forward_progress_guarantee_t : _query_object< get_forward_progress_guarantee_t >
+{
+};
+/// CPO for getting the `forward_progress_guarantee` of a scheduler.
+inline constexpr get_forward_progress_guarantee_t get_forward_progress_guarantee{};
+
+/// Concept for schedulers: copyable handles to an execution resource, equal only if they name the
+/// same one.
+template < typename T >
+concept scheduler =
+    std::derived_from< typename std::remove_cvref_t< T >::scheduler_concept, scheduler_tag > &&
+    requires( T&& sch ) {
+            { schedule( (T&&) sch ) } -> sender;
+            { get_forward_progress_guarantee( sch ) } -> std::same_as< forward_progress_guarantee >;
+    } && std::equality_comparable< std::remove_cvref_t< T > > &&
+    std::copyable< std::remove_cvref_t< T > >;
+
+/// The sender that `schedule()` returns for an lvalue `Sch`.
+template < typename Sch >
+using _schedule_type = decltype( ecor::schedule( std::declval< Sch& >() ) );
+
+template < typename T >
+struct _is_scheduler : std::bool_constant< scheduler< T > >
+{
+};
+
+struct get_scheduler_t : _query_object< get_scheduler_t, _is_scheduler >
+{
+};
+/// CPO for getting the scheduler an environment offers for new work.
+inline constexpr get_scheduler_t get_scheduler{};
+
+struct get_start_scheduler_t : _query_object< get_start_scheduler_t, _is_scheduler >
+{
+};
+/// CPO for getting the scheduler that an operation whose receiver has this environment is started
+/// on.
+inline constexpr get_start_scheduler_t get_start_scheduler{};
+
+struct get_delegation_scheduler_t : _query_object< get_delegation_scheduler_t, _is_scheduler >
+{
+};
+/// CPO for getting a scheduler that runs work on behalf of whoever waits for it.
+inline constexpr get_delegation_scheduler_t get_delegation_scheduler{};
+
+template < typename T >
+concept _completion_tag = std::same_as< T, set_value_t > || std::same_as< T, set_error_t > ||
+                          std::same_as< T, set_stopped_t >;
+
+/// CPO for getting the scheduler on which the sender `s` completes with `Tag`, for a receiver with
+/// the environment `env`: `get_completion_scheduler< set_value_t >( get_env( s ), env )`. Works
+/// without `env` where the answer does not depend on it, and is not callable where the sender does
+/// not know. With `env`, a scheduler that does not answer is its own completion scheduler.
+template < _completion_tag Tag >
+struct get_completion_scheduler_t
+{
+        template < typename Q, typename... Env >
+                requires(
+                    _try_queryable< Q, get_completion_scheduler_t, Env... > ||
+                    (sizeof...( Env ) > 0 && scheduler< Q >) )
+        auto operator()( Q const& q, Env const&... env ) const noexcept
+        {
+                if constexpr ( _try_queryable< Q, get_completion_scheduler_t, Env... > )
+                        return _resolve( _try_query( q, *this, env... ), env... );
+                else
+                        return q;
+        }
+
+private:
+        /// Follows the value completion schedulers from `sch` to one that is its own.
+        template < typename Sch, typename... Env >
+        static auto _resolve( Sch sch, Env const&... env ) noexcept
+        {
+                static_assert( scheduler< Sch >, "The answer to the query has a wrong type" );
+                using query_t = get_completion_scheduler_t< set_value_t >;
+                if constexpr ( !_try_queryable< Sch, query_t, Env... > ) {
+                        return sch;
+                } else {
+                        auto next = _try_query( sch, query_t{}, env... );
+                        if constexpr ( std::same_as< decltype( next ), Sch > ) {
+                                while ( !( next == sch ) ) {
+                                        sch  = std::move( next );
+                                        next = _try_query( sch, query_t{}, env... );
+                                }
+                                return sch;
+                        } else {
+                                return _resolve( std::move( next ), env... );
+                        }
+                }
+        }
+};
+template < _completion_tag Tag >
+inline constexpr get_completion_scheduler_t< Tag > get_completion_scheduler{};
+
+/// The attributes of a sender that completes with `Tag` inside `start()`: on the scheduler of the
+/// receiver's environment.
+template < typename Tag >
+struct _inline_attrs
+{
+        template < typename Env >
+                requires std::invocable< get_scheduler_t, Env const& >
+        [[nodiscard]] auto
+        query( get_completion_scheduler_t< Tag > /*tag*/, Env const& env ) const noexcept
+        {
+                return get_scheduler( env );
+        }
+};
+
+// ------------------------------------------------------------------------------
+
 template < typename T >
 struct _just_error
 {
@@ -3075,6 +3236,18 @@ struct _just_error
                     receiver_for< R, _just_error< T > >,
                     "Receiver does not satisfy the requirements for the sender's completion signatures" );
                 return _op{ err, std::move( receiver ) };
+        }
+
+        /// Completes where it is started already.
+        [[nodiscard]] _just_error
+        affine() && noexcept( std::is_nothrow_move_constructible_v< _just_error > )
+        {
+                return std::move( *this );
+        }
+
+        [[nodiscard]] static _inline_attrs< set_error_t > get_env() noexcept
+        {
+                return {};
         }
 
         using completion_signatures = ecor::completion_signatures< set_error_t( T ) >;
@@ -3139,6 +3312,18 @@ struct _just_value
                 return _op< R >{ _vals, std::move( receiver ) };
         }
 
+        /// Completes where it is started already.
+        [[nodiscard]] _just_value
+        affine() && noexcept( std::is_nothrow_move_constructible_v< _just_value > )
+        {
+                return std::move( *this );
+        }
+
+        [[nodiscard]] static _inline_attrs< set_value_t > get_env() noexcept
+        {
+                return {};
+        }
+
         using completion_signatures = ecor::completion_signatures< set_value_t( Ts... ) >;
 };
 
@@ -3178,6 +3363,18 @@ struct _just_stopped
                     "Receiver does not satisfy the requirements for just_stopped's completion signatures" );
                 return _op< R >{ std::move( receiver ) };
         }
+
+        /// Completes where it is started already.
+        [[nodiscard]] _just_stopped
+        affine() && noexcept( std::is_nothrow_move_constructible_v< _just_stopped > )
+        {
+                return std::move( *this );
+        }
+
+        [[nodiscard]] static _inline_attrs< set_stopped_t > get_env() noexcept
+        {
+                return {};
+        }
 };
 
 /// CPO returning a sender that completes with `set_stopped()` as soon as it is started, whatever
@@ -3195,6 +3392,102 @@ struct _just_stopped_t
 };
 
 inline constexpr _just_stopped_t just_stopped{};
+
+template < typename Q >
+struct _read_env
+{
+        using sender_concept = sender_t;
+
+        template < typename Env >
+        completion_signatures<
+            set_value_t( std::invoke_result_t< Q const&, std::remove_cvref_t< Env > const& > ) >
+        get_completion_signatures( Env&& /*env*/ ) const noexcept
+        {
+                return {};
+        }
+
+        template < receiver R >
+        struct _op
+        {
+                using operation_state_concept = operation_state_t;
+
+                ECOR_NO_UNIQUE_ADDRESS Q _query;
+                R                        _receiver;
+
+                void start() noexcept
+                {
+                        _receiver.set_value(
+                            std::as_const( _query )( ecor::get_env( _receiver ) ) );
+                }
+        };
+
+        template < receiver R >
+        auto connect( R receiver ) const noexcept(
+            std::is_nothrow_copy_constructible_v< Q > && std::is_nothrow_move_constructible_v< R > )
+        {
+                static_assert(
+                    receiver_for< R, _read_env >,
+                    "Receiver does not satisfy the requirements for read_env's completion signatures" );
+                return _op< R >{ _query, std::move( receiver ) };
+        }
+
+        /// Completes where it is started already.
+        [[nodiscard]] _read_env
+        affine() && noexcept( std::is_nothrow_move_constructible_v< _read_env > )
+        {
+                return std::move( *this );
+        }
+
+        [[nodiscard]] static _inline_attrs< set_value_t > get_env() noexcept
+        {
+                return {};
+        }
+
+        ECOR_NO_UNIQUE_ADDRESS Q _query;
+};
+
+struct _read_env_t
+{
+        template < typename Q >
+        [[nodiscard]] _read_env< Q > operator()( Q query ) const
+            noexcept( std::is_nothrow_move_constructible_v< Q > )
+        {
+                return { std::move( query ) };
+        }
+};
+/// P2300's `read_env`: a sender that completes with `query( env )` as soon as it is started, where
+/// `env` is the environment of its receiver.
+///
+/// Usage: `inplace_stop_token token = co_await ecor::read_env( ecor::get_stop_token );`
+inline constexpr _read_env_t read_env{};
+
+/// P2300's `inline_scheduler`: `schedule()` completes inside `start()`, wherever that runs.
+struct inline_scheduler
+{
+        using scheduler_concept = scheduler_tag;
+
+        [[nodiscard]] static _just_value<> schedule() noexcept
+        {
+                return {};
+        }
+
+        [[nodiscard]] static constexpr forward_progress_guarantee
+        query( get_forward_progress_guarantee_t /*tag*/ ) noexcept
+        {
+                return forward_progress_guarantee::weakly_parallel;
+        }
+
+        template < typename Env >
+                requires std::invocable< get_scheduler_t, Env const& >
+        [[nodiscard]] auto
+        query( get_completion_scheduler_t< set_value_t > /*tag*/, Env const& env ) const noexcept
+        {
+                return get_scheduler( env );
+        }
+
+        friend bool
+        operator==( inline_scheduler const&, inline_scheduler const& ) noexcept = default;
+};
 
 // ------------------------------------------------------------------------------
 
@@ -3742,6 +4035,124 @@ private:
         _request_core _core;
 };
 
+struct task_core;
+struct task_core_scheduler;
+
+template < receiver R >
+struct _core_schedule_op;
+
+/// The sender of `task_core_scheduler::schedule()`.
+struct _core_schedule_sender
+{
+        using sender_concept = sender_t;
+
+        template < typename Env >
+        using _completions = std::conditional_t<
+            unstoppable_token< _stop_token_of_t< std::remove_cvref_t< Env > > >,
+            completion_signatures< set_value_t() >,
+            completion_signatures< set_value_t(), set_stopped_t() > >;
+
+        template < typename Env >
+        _completions< Env > get_completion_signatures( Env&& /*env*/ ) const noexcept
+        {
+                return {};
+        }
+
+        template < receiver R >
+        _core_schedule_op< R > connect( R receiver ) const
+            noexcept( std::is_nothrow_move_constructible_v< R > )
+        {
+                static_assert(
+                    receiver_for< R, _core_schedule_sender >,
+                    "Receiver does not satisfy the requirements for schedule's completion signatures" );
+                return { *_core, std::move( receiver ) };
+        }
+
+        /// The scheduler, which answers for its senders.
+        [[nodiscard]] task_core_scheduler get_env() const noexcept;
+
+        task_core* _core;
+};
+
+/// The scheduler of a `task_core`, returned by `task_core::sched()`. The core must outlive
+/// the scheduler and every operation started on it.
+///
+/// `schedule()` completes inside a later `run_once()`, after the items already on the ready list:
+/// with `set_stopped()` if a stop was requested by then, else with `set_value()`. It allocates
+/// nothing.
+///
+/// Not thread-safe, and not usable from an interrupt: an operation is started and destroyed on the
+/// thread that runs the core.
+struct task_core_scheduler
+{
+        using scheduler_concept = scheduler_tag;
+
+        explicit task_core_scheduler( task_core& core ) noexcept
+          : _core( &core )
+        {
+        }
+
+        [[nodiscard]] _core_schedule_sender schedule() const noexcept
+        {
+                return { _core };
+        }
+
+        /// One item runs at a time, and holds up the others until it returns.
+        [[nodiscard]] static constexpr forward_progress_guarantee
+        query( get_forward_progress_guarantee_t /*tag*/ ) noexcept
+        {
+                return forward_progress_guarantee::weakly_parallel;
+        }
+
+        template < typename Tag >
+                requires( !std::same_as< Tag, set_error_t > )
+        [[nodiscard]] task_core_scheduler
+        query( get_completion_scheduler_t< Tag > /*tag*/ ) const noexcept
+        {
+                return *this;
+        }
+
+        friend bool
+        operator==( task_core_scheduler const&, task_core_scheduler const& ) noexcept = default;
+
+private:
+        task_core* _core;
+};
+
+inline task_core_scheduler _core_schedule_sender::get_env() const noexcept
+{
+        return task_core_scheduler{ *_core };
+}
+
+/// The environment of what `Owner` runs: its scheduler is that of `Owner::_core`, and with
+/// `Stoppable` its stop token that of `Owner::_stop_src`. Valid as long as the owner.
+template < typename Owner, bool Stoppable >
+struct _owner_env
+{
+        Owner const* _owner;
+
+        [[nodiscard]] task_core_scheduler query( get_scheduler_t /*tag*/ ) const noexcept
+        {
+                return task_core_scheduler{ _owner->_core };
+        }
+
+        [[nodiscard]] task_core_scheduler query( get_start_scheduler_t /*tag*/ ) const noexcept
+        {
+                return task_core_scheduler{ _owner->_core };
+        }
+
+        [[nodiscard]] task_core_scheduler query( get_delegation_scheduler_t /*tag*/ ) const noexcept
+        {
+                return task_core_scheduler{ _owner->_core };
+        }
+
+        [[nodiscard]] inplace_stop_token query( get_stop_token_t /*tag*/ ) const noexcept
+                requires( Stoppable )
+        {
+                return _owner->_stop_src.get_token();
+        }
+};
+
 /// Base class for any item that can be placed in the `task_core` ready queue and resumed.
 ///
 /// A derived type passes the constructor the function that runs it, and `resume()` calls that
@@ -3813,6 +4224,11 @@ struct task_core
                 _ready_tasks.link_back( op );
         }
 
+        [[nodiscard]] task_core_scheduler sched() noexcept
+        {
+                return task_core_scheduler{ *this };
+        }
+
 private:
         zll::ll_list< schedulable > _ready_tasks;
 };
@@ -3832,6 +4248,41 @@ struct _reschedulable : schedulable
         }
 
         task_core& _core;
+};
+
+template < receiver R >
+struct _core_schedule_op : _reschedulable
+{
+        using operation_state_concept = operation_state_t;
+
+        _core_schedule_op( task_core& core, R r ) noexcept(
+            std::is_nothrow_move_constructible_v< R > )
+          : _reschedulable( core, &schedulable::_resume_of< _core_schedule_op > )
+          , _r( std::move( r ) )
+        {
+        }
+
+        _core_schedule_op( _core_schedule_op const& )            = delete;
+        _core_schedule_op& operator=( _core_schedule_op const& ) = delete;
+
+        void start() noexcept
+        {
+                this->_reschedule();
+        }
+
+        void _resume()
+        {
+                if constexpr ( !unstoppable_token< _stop_token_of_t< env_type< R > > > ) {
+                        if ( get_stop_token( ecor::get_env( _r ) ).stop_requested() ) {
+                                _r.set_stopped();
+                                return;
+                        }
+                }
+                _r.set_value();
+        }
+
+private:
+        R _r;
 };
 
 template < class Alloc >
@@ -4275,10 +4726,21 @@ struct _promise_lazy_node
                 _node().~_promise_sched_node();
         }
 
+        /// Precondition: the task has started.
+        [[nodiscard]] task_core& _task_core() const noexcept
+        {
+                return _node()._core;
+        }
+
 private:
         _promise_sched_node& _node() noexcept
         {
                 return *std::launder( reinterpret_cast< _promise_sched_node* >( _node_buf ) );
+        }
+
+        [[nodiscard]] _promise_sched_node const& _node() const noexcept
+        {
+                return *std::launder( reinterpret_cast< _promise_sched_node const* >( _node_buf ) );
         }
 
         struct _node_args
@@ -4332,22 +4794,6 @@ struct _get_debug_parent_t
 };
 
 inline constexpr _get_debug_parent_t _get_debug_parent{};
-
-struct _debug_parent_env
-{
-        inplace_stop_token         _token;
-        _promise_debug_link const* _parent;
-
-        [[nodiscard]] inplace_stop_token query( get_stop_token_t /*tag*/ ) const noexcept
-        {
-                return _token;
-        }
-
-        [[nodiscard]] _promise_debug_link const* query( _get_debug_parent_t /*tag*/ ) const noexcept
-        {
-                return _parent;
-        }
-};
 
 template < bool DebugParent >
 using _promise_debug_base_t =
@@ -4536,17 +4982,53 @@ public:
 
         inplace_stop_token token;
 
-        using _env = std::conditional_t<
-            _has_debug_parent,
-            _debug_parent_env,
-            stop_token_env< inplace_stop_token > >;
+        /// Precondition: the task has started.
+        [[nodiscard]] task_core_scheduler _scheduler() const noexcept
+        {
+                if constexpr ( _lazy_node )
+                        return task_core_scheduler{ _node._task_core() };
+                else
+                        return task_core_scheduler{ _node_base::_core };
+        }
+
+        /// The environment of what a started task awaits. Valid as long as the promise.
+        struct _env
+        {
+                _promise_core const* _promise;
+
+                [[nodiscard]] inplace_stop_token query( get_stop_token_t /*tag*/ ) const noexcept
+                {
+                        return _promise->token;
+                }
+
+                [[nodiscard]] task_core_scheduler query( get_scheduler_t /*tag*/ ) const noexcept
+                {
+                        return _promise->_scheduler();
+                }
+
+                [[nodiscard]] task_core_scheduler
+                query( get_start_scheduler_t /*tag*/ ) const noexcept
+                {
+                        return _promise->_scheduler();
+                }
+
+                [[nodiscard]] task_core_scheduler
+                query( get_delegation_scheduler_t /*tag*/ ) const noexcept
+                {
+                        return _promise->_scheduler();
+                }
+
+                [[nodiscard]] _promise_debug_link const*
+                query( _get_debug_parent_t /*tag*/ ) const noexcept
+                        requires( DebugParent )
+                {
+                        return _promise;
+                }
+        };
 
         [[nodiscard]] _env get_env() const noexcept
         {
-                if constexpr ( _has_debug_parent )
-                        return { token, this };
-                else
-                        return { token };
+                return { this };
         }
 
         ECOR_NO_UNIQUE_ADDRESS trace_type trace;
@@ -5411,47 +5893,38 @@ struct _when_on_stop
         }
 };
 
+/// The completion `Tag( A... )`, holding its arguments until `deliver()`.
 template < typename Sig >
-struct _when_any_slot;
+struct _kept_completion;
 
-template < typename... A >
-struct _when_any_slot< set_value_t( A... ) >
+template < typename Tag, typename... A >
+struct _kept_completion< Tag( A... ) >
 {
-        using type = std::tuple< A... >;
+        template < typename... Args >
+                requires( std::constructible_from< std::tuple< A... >, Args... > )
+        explicit _kept_completion( Args&&... args )
+          : _args( (Args&&) args... )
+        {
+        }
 
+        /// `r` may destroy this object.
         template < typename R >
-        static void deliver( R& r, type& t ) noexcept
+        void deliver( R& r )
         {
                 std::apply(
                     [&]( A&... a ) {
-                            r.set_value( std::move( a )... );
+                            if constexpr ( std::same_as< Tag, set_value_t > )
+                                    r.set_value( std::move( a )... );
+                            else if constexpr ( std::same_as< Tag, set_error_t > )
+                                    r.set_error( std::move( a )... );
+                            else
+                                    r.set_stopped();
                     },
-                    t );
+                    _args );
         }
-};
 
-template < typename E >
-struct _when_any_slot< set_error_t( E ) >
-{
-        using type = std::tuple< E >;
-
-        template < typename R >
-        static void deliver( R& r, type& t ) noexcept
-        {
-                r.set_error( std::move( std::get< 0 >( t ) ) );
-        }
-};
-
-template <>
-struct _when_any_slot< set_stopped_t() >
-{
-        using type = std::tuple<>;
-
-        template < typename R >
-        static void deliver( R& r, type& /*t*/ ) noexcept
-        {
-                r.set_stopped();
-        }
+private:
+        std::tuple< A... > _args;
 };
 
 template < typename Env >
@@ -5482,7 +5955,7 @@ template < typename R, typename... Sigs, typename Count >
 struct _when_any_op_base< R, completion_signatures< Sigs... >, Count > : _when_core< Count >
 {
         template < typename Sig >
-        using _stored_t = typename _when_any_slot< Sig >::type;
+        using _stored_t = _kept_completion< Sig >;
 
         using _env_t    = std::remove_cvref_t< env_type< R > >;
         using _rtoken_t = _stop_token_of_t< _env_t >;
@@ -5581,7 +6054,7 @@ struct _when_any_op_base< R, completion_signatures< Sigs... >, Count > : _when_c
                 }
                 if ( op._finish_stopped() )
                         return;
-                _when_any_slot< Sig >::deliver( op._recv, stored );
+                stored.deliver( op._recv );
         }
 
         R _recv;
@@ -6173,6 +6646,12 @@ struct _as_variant
                 return std::move( _s ).connect( _recv< R >{ std::move( receiver ) } );
         }
 
+        /// Completes where `S` does.
+        [[nodiscard]] env_type< S > get_env() const noexcept
+        {
+                return ecor::get_env( _s );
+        }
+
 private:
         S _s;
 };
@@ -6448,6 +6927,12 @@ struct _then
                     "Receiver does not satisfy the requirements for the then sender's completion signatures" );
                 return std::move( _s ).connect(
                     _recv< R >{ std::move( receiver ), std::move( _f ) } );
+        }
+
+        /// Completes where `S` does.
+        [[nodiscard]] env_type< S > get_env() const noexcept
+        {
+                return ecor::get_env( _s );
         }
 
         S _s;
@@ -6949,6 +7434,12 @@ struct _unstoppable
                 return std::move( _s ).connect( _recv< R >{ std::move( receiver ) } );
         }
 
+        /// Completes where `S` does.
+        [[nodiscard]] env_type< S > get_env() const noexcept
+        {
+                return ecor::get_env( _s );
+        }
+
         S _s;
 };
 
@@ -6963,6 +7454,612 @@ inline constexpr struct unstoppable_t : sender_adaptor_closure< unstoppable_t >
         }
 
 } unstoppable{};
+
+/// The destination of `continues_on`: the scheduler it was given.
+template < typename Sch >
+struct _to_given
+{
+        ECOR_NO_UNIQUE_ADDRESS Sch _sch;
+
+        template < typename Env >
+        static consteval void _check()
+        {
+        }
+
+        Sch operator()( auto const&... /*env*/ ) const noexcept
+        {
+                return _sch;
+        }
+};
+
+/// The scheduler that `To` names for a receiver with the environment `Env`.
+template < typename To, typename Env >
+using _destination_t = std::invoke_result_t< To const&, std::remove_cvref_t< Env > const& >;
+
+/// Runs `S`, keeps its completion, and delivers it from an operation of `schedule()` on the
+/// scheduler that `_to` names for the receiver's environment. That environment is not read before
+/// `start()`.
+///
+/// The two operations share `_ops`: the predecessor's is destroyed inside its own completion,
+/// once the arguments are copied out of it, and the scheduling one is built in its place.
+/// `_keep()` and `_move_on()` run inside the predecessor's completion and touch nothing after the
+/// scheduling operation's `start()`.
+template < typename S, typename To, typename R, typename Sigs >
+struct _continues_on_op;
+
+template < typename S, typename To, typename R, typename... Sigs >
+struct _continues_on_op< S, To, R, completion_signatures< Sigs... > >
+{
+        using operation_state_concept = operation_state_t;
+
+        struct _pred_r
+        {
+                using receiver_concept = receiver_t;
+
+                _continues_on_op* _op;
+
+                template < typename... A >
+                void set_value( A&&... a )
+                {
+                        _op->template _keep< set_value_t( std::decay_t< A >... ) >( (A&&) a... );
+                }
+
+                template < typename E >
+                void set_error( E&& e )
+                {
+                        _op->template _keep< set_error_t( std::decay_t< E > ) >( (E&&) e );
+                }
+
+                void set_stopped()
+                {
+                        _op->template _keep< set_stopped_t() >();
+                }
+
+                [[nodiscard]] env_type< R > get_env() const noexcept
+                {
+                        return ecor::get_env( _op->_r );
+                }
+        };
+
+        struct _sch_r
+        {
+                using receiver_concept = receiver_t;
+
+                _continues_on_op* _op;
+
+                void set_value()
+                {
+                        _op->_kept.visit( [op = _op]( auto& kept ) {
+                                kept.deliver( op->_r );
+                        } );
+                }
+
+                template < typename E >
+                void set_error( E&& e )
+                {
+                        _op->_r.set_error( (E&&) e );
+                }
+
+                void set_stopped()
+                {
+                        _op->_r.set_stopped();
+                }
+
+                [[nodiscard]] env_type< R > get_env() const noexcept
+                {
+                        return ecor::get_env( _op->_r );
+                }
+        };
+
+        using _pred_op_t = connect_type< S, _pred_r >;
+        using _sch_op_t =
+            connect_type< _schedule_type< _destination_t< To, env_type< R > > >, _sch_r >;
+
+        _continues_on_op( S&& s, To to, R r )
+          : _r( std::move( r ) )
+          , _to( std::move( to ) )
+        {
+                _ops.template emplace_empty_from< _pred_op_t >( [&] {
+                        return ecor::connect( std::move( s ), _pred_r{ this } );
+                } );
+        }
+
+        _continues_on_op( _continues_on_op const& )            = delete;
+        _continues_on_op& operator=( _continues_on_op const& ) = delete;
+
+        void start()
+        {
+                _ops.template get< _pred_op_t >().start();
+        }
+
+        template < typename Sig, typename... A >
+        void _keep( A&&... a )
+        {
+                _kept.template emplace_empty< _kept_completion< Sig > >( (A&&) a... );
+                _move_on();
+        }
+
+        /// Shared by the completions of all signatures.
+        void _move_on()
+        {
+                _ops.reset();
+                auto& next = _ops.template emplace_empty_from< _sch_op_t >( [&] {
+                        auto sch = _to( ecor::get_env( _r ) );
+                        return ecor::connect( ecor::schedule( sch ), _sch_r{ this } );
+                } );
+                next.start();
+        }
+
+        R                         _r;
+        ECOR_NO_UNIQUE_ADDRESS To _to;
+
+        inplace_variant< _kept_completion< Sigs >... >           _kept;
+        _unique_into_t< inplace_variant, _pred_op_t, _sch_op_t > _ops;
+};
+
+/// The attributes of `continues_on`: values come on the scheduler `_to` names. Errors and stops
+/// have no answer: the scheduling operation may fail or stop elsewhere.
+template < typename To >
+struct _continues_on_attrs
+{
+        ECOR_NO_UNIQUE_ADDRESS To _to;
+
+        template < typename... Env >
+                requires std::invocable< To const&, Env const&... > &&
+                         std::invocable<
+                             get_completion_scheduler_t< set_value_t >,
+                             std::invoke_result_t< To const&, Env const&... >,
+                             Env const&... >
+        [[nodiscard]] auto
+        query( get_completion_scheduler_t< set_value_t > tag, Env const&... env ) const noexcept
+        {
+                return tag( _to( env... ), env... );
+        }
+};
+
+/// Completes as `S` does, but on the scheduler `To` names. The arguments of the completion are
+/// decayed copies.
+template < sender S, typename To >
+struct _continues_on
+{
+        using sender_concept = sender_t;
+
+        template < typename Env >
+        using _pred_sigs_t = _sigs_merge_t<
+            _decay_sigs_t< _sender_completions_t< S, std::remove_cvref_t< Env > > > >;
+
+        template < typename Env >
+        using _completions = _sigs_merge_t<
+            _pred_sigs_t< Env >,
+            _filter_out_t<
+                set_value_t,
+                _sender_completions_t<
+                    _schedule_type< _destination_t< To, Env > >,
+                    std::remove_cvref_t< Env > > > >;
+
+        template < typename Env >
+        auto get_completion_signatures( Env&& /*env*/ ) noexcept
+        {
+                To::template _check< std::remove_cvref_t< Env > >();
+                return _completions< Env >{};
+        }
+
+        template < receiver R >
+        auto connect( R receiver ) &&
+        {
+                static_assert(
+                    !std::same_as< _pred_sigs_t< env_type< R > >, completion_signatures<> >,
+                    "continues_on, on and affine need a sender that can complete" );
+                static_assert(
+                    receiver_for< R, _continues_on >,
+                    "Receiver does not satisfy the requirements for the continues_on sender's completion signatures" );
+                return _continues_on_op< S, To, R, _pred_sigs_t< env_type< R > > >(
+                    std::move( _s ), std::move( _to ), std::move( receiver ) );
+        }
+
+        [[nodiscard]] _continues_on_attrs< To > get_env() const noexcept
+        {
+                return { _to };
+        }
+
+        S                         _s;
+        ECOR_NO_UNIQUE_ADDRESS To _to;
+};
+
+/// The adaptor `continues_on( sch )` returns.
+template < typename Sch >
+struct _continues_on_closure : sender_adaptor_closure< _continues_on_closure< Sch > >
+{
+        Sch _sch;
+
+        template < typename Self, sender S >
+        ECOR_FORCE_INLINE auto operator()( this Self&& self, S&& s )
+        {
+                using result_t = _continues_on< std::remove_cvref_t< S >, _to_given< Sch > >;
+                return result_t{ (S&&) s, { ( (Self&&) self )._sch } };
+        }
+};
+
+/// P2300's `continues_on`: the sender before it runs where it is started, and what follows runs on
+/// the scheduler `sch`. The completion, with copies of its arguments, waits in the operation
+/// state for its turn on `sch`. If a stop is requested by then, the completion is dropped and
+/// the receiver is completed stopped.
+///
+/// Unlike in P2300, nothing turns an exception into an error: copying the arguments must not
+/// throw.
+///
+/// Usage: `co_await ( read( dev ) | ecor::continues_on( core.sched() ) | ecor::then( f ) )`
+inline constexpr struct continues_on_t
+{
+        template < scheduler Sch >
+        constexpr auto operator()( Sch sch ) const
+        {
+                return _continues_on_closure< Sch >{ {}, std::move( sch ) };
+        }
+
+        template < sender S, scheduler Sch >
+        auto operator()( S s, Sch sch ) const
+        {
+                return _continues_on< S, _to_given< Sch > >{ std::move( s ), { std::move( sch ) } };
+        }
+
+} continues_on{};
+
+/// `Env` for something started on `_sch`; every query but `get_start_scheduler` goes to `Env`.
+template < typename Env, typename Sch >
+struct _started_on_env
+{
+        ECOR_NO_UNIQUE_ADDRESS Env _env;
+        ECOR_NO_UNIQUE_ADDRESS Sch _sch;
+
+        [[nodiscard]] Sch query( get_start_scheduler_t /*tag*/ ) const noexcept
+        {
+                return _sch;
+        }
+
+        template < typename Tag >
+                requires(
+                    !std::same_as< Tag, get_start_scheduler_t > &&
+                    requires( Env const& e, Tag t ) { e.query( t ); } )
+        [[nodiscard]] decltype( auto ) query( Tag t ) const noexcept
+        {
+                return _env.query( t );
+        }
+};
+
+/// Runs an operation of `schedule( _sch )`, then `S` from its completion.
+///
+/// The two operations share `_ops`: the scheduling one is destroyed inside its own completion, and
+/// that of `S` is built in its place. `_begin()` runs inside the scheduling operation's completion
+/// and touches nothing after the next operation's `start()`.
+template < typename Sch, typename S, typename R >
+struct _starts_on_op
+{
+        using operation_state_concept = operation_state_t;
+
+        struct _sch_r
+        {
+                using receiver_concept = receiver_t;
+
+                _starts_on_op* _op;
+
+                void set_value()
+                {
+                        _op->_begin();
+                }
+
+                template < typename E >
+                void set_error( E&& e )
+                {
+                        _op->_r.set_error( (E&&) e );
+                }
+
+                void set_stopped()
+                {
+                        _op->_r.set_stopped();
+                }
+
+                [[nodiscard]] env_type< R > get_env() const noexcept
+                {
+                        return ecor::get_env( _op->_r );
+                }
+        };
+
+        struct _child_r
+        {
+                using receiver_concept = receiver_t;
+
+                _starts_on_op* _op;
+
+                template < typename... A >
+                void set_value( A&&... a )
+                {
+                        _op->_r.set_value( (A&&) a... );
+                }
+
+                template < typename E >
+                void set_error( E&& e )
+                {
+                        _op->_r.set_error( (E&&) e );
+                }
+
+                void set_stopped()
+                {
+                        _op->_r.set_stopped();
+                }
+
+                [[nodiscard]] _started_on_env< std::remove_cvref_t< env_type< R > >, Sch >
+                get_env() const noexcept
+                {
+                        return { ecor::get_env( _op->_r ), _op->_sch };
+                }
+        };
+
+        using _sch_op_t   = connect_type< _schedule_type< Sch >, _sch_r >;
+        using _child_op_t = connect_type< S, _child_r >;
+
+        _starts_on_op( Sch sch, S&& s, R r )
+          : _r( std::move( r ) )
+          , _sch( std::move( sch ) )
+          , _s( std::move( s ) )
+        {
+                _ops.template emplace_empty_from< _sch_op_t >( [&] {
+                        return ecor::connect( ecor::schedule( _sch ), _sch_r{ this } );
+                } );
+        }
+
+        _starts_on_op( _starts_on_op const& )            = delete;
+        _starts_on_op& operator=( _starts_on_op const& ) = delete;
+
+        void start()
+        {
+                _ops.template get< _sch_op_t >().start();
+        }
+
+        void _begin()
+        {
+                _ops.reset();
+                auto& next = _ops.template emplace_empty_from< _child_op_t >( [&] {
+                        return ecor::connect( std::move( _s ), _child_r{ this } );
+                } );
+                next.start();
+        }
+
+        R                          _r;
+        ECOR_NO_UNIQUE_ADDRESS Sch _sch;
+        S                          _s;
+
+        _unique_into_t< inplace_variant, _sch_op_t, _child_op_t > _ops;
+};
+
+/// Completes as `S` does, started on `Sch`.
+template < scheduler Sch, sender S >
+struct _starts_on
+{
+        using sender_concept = sender_t;
+
+        template < typename Env >
+        using _completions = _sigs_merge_t<
+            _sender_completions_t< S, _started_on_env< std::remove_cvref_t< Env >, Sch > >,
+            _filter_out_t<
+                set_value_t,
+                _sender_completions_t< _schedule_type< Sch >, std::remove_cvref_t< Env > > > >;
+
+        template < typename Env >
+        _completions< Env > get_completion_signatures( Env&& /*env*/ ) noexcept
+        {
+                return {};
+        }
+
+        template < receiver R >
+        auto connect( R receiver ) &&
+        {
+                static_assert(
+                    receiver_for< R, _starts_on >,
+                    "Receiver does not satisfy the requirements for the starts_on sender's completion signatures" );
+                return _starts_on_op< Sch, S, R >(
+                    std::move( _sch ), std::move( _s ), std::move( receiver ) );
+        }
+
+        ECOR_NO_UNIQUE_ADDRESS Sch _sch;
+        S                          _s;
+};
+
+/// P2300's `starts_on`: starts the sender `s` on the scheduler `sch`, which `s` can read with
+/// `get_start_scheduler`. It completes wherever `s` does. If a stop is requested before
+/// its turn on `sch`, `s` is never started and the receiver is completed stopped.
+///
+/// A task is started on `sch`, but its body runs on the core of its own context.
+///
+/// Usage: `co_await ecor::starts_on( core.sched(), ecor::just() | ecor::then( f ) );`
+inline constexpr struct starts_on_t
+{
+        template < scheduler Sch, sender S >
+        auto operator()( Sch sch, S s ) const
+        {
+                return _starts_on< Sch, S >{ std::move( sch ), std::move( s ) };
+        }
+
+} starts_on{};
+
+/// The destination of `on( sch, s )`: the scheduler the operation was started on.
+struct _to_start
+{
+        template < typename Env >
+        static consteval void _check()
+        {
+                static_assert(
+                    std::invocable< get_start_scheduler_t, Env const& >,
+                    "on() and affine() return to the scheduler they were started on, so the "
+                    "receiver's environment must answer get_start_scheduler" );
+        }
+
+        template < typename Env >
+                requires std::invocable< get_start_scheduler_t, Env const& >
+        auto operator()( Env const& env ) const noexcept
+        {
+                return get_start_scheduler( env );
+        }
+};
+
+/// The destination of `on( s, sch, closure )`: the scheduler on which `s`, whose attributes are
+/// `Attrs`, completes with a value. The attributes must stay valid when `s` is moved.
+template < typename Attrs >
+struct _to_completion
+{
+        ECOR_NO_UNIQUE_ADDRESS Attrs _attrs;
+
+        template < typename Env >
+        static consteval void _check()
+        {
+                static_assert(
+                    std::invocable<
+                        get_completion_scheduler_t< set_value_t >,
+                        Attrs const&,
+                        Env const& >,
+                    "on( s, sch, closure ) returns to the scheduler on which s completes, so s must "
+                    "answer get_completion_scheduler< set_value_t >" );
+        }
+
+        template < typename Env >
+                requires std::
+                    invocable< get_completion_scheduler_t< set_value_t >, Attrs const&, Env const& >
+            auto operator()( Env const& env ) const noexcept
+        {
+                return get_completion_scheduler< set_value_t >( _attrs, env );
+        }
+};
+
+/// The adaptor `on( sch, closure )` returns.
+template < typename Sch, typename C >
+struct _on_closure;
+
+/// P2300's `on`: runs work on another scheduler and comes back.
+///
+/// `on( sch, s )` starts the sender `s` on `sch` and completes on the scheduler it was itself
+/// started on. `on( s, sch, closure )`, or `s | on( sch, closure )`, runs `s` in place, what the
+/// adaptor `closure` adds to it on `sch`, and completes on the scheduler `s` completed on.
+///
+/// Each move is a `starts_on` or a `continues_on` and stops like one: a stop requested before the
+/// turn on the next scheduler completes the receiver stopped.
+///
+/// The way back needs an answer: the receiver's environment to `get_start_scheduler`, or `s` in the
+/// second form to `get_completion_scheduler< set_value_t >`, with attributes that do not refer to
+/// `s` itself.
+///
+/// Usage: `int v = co_await ecor::on( io.sched(), ecor::just( 1 ) | ecor::then( f ) );`
+inline constexpr struct on_t
+{
+        template < scheduler Sch, sender S >
+        auto operator()( Sch sch, S s ) const
+        {
+                using inner_t = _starts_on< Sch, S >;
+                return _continues_on< inner_t, _to_start >{
+                    inner_t{ std::move( sch ), std::move( s ) }, {} };
+        }
+
+        template < sender S, scheduler Sch, _adaptor_closure C >
+        auto operator()( S s, Sch sch, C closure ) const
+        {
+                using to_t = _to_completion< std::remove_cvref_t< env_type< S > > >;
+                to_t to{ ecor::get_env( s ) };
+                auto inner =
+                    std::move( closure )( continues_on( std::move( s ), std::move( sch ) ) );
+                return _continues_on< decltype( inner ), to_t >{
+                    std::move( inner ), std::move( to ) };
+        }
+
+        template < scheduler Sch, _adaptor_closure C >
+        constexpr auto operator()( Sch sch, C closure ) const
+        {
+                return _on_closure< Sch, C >{ {}, std::move( sch ), std::move( closure ) };
+        }
+
+} on{};
+
+template < typename Sch, typename C >
+struct _on_closure : sender_adaptor_closure< _on_closure< Sch, C > >
+{
+        Sch _sch;
+        C   _closure;
+
+        template < typename Self, sender S >
+        ECOR_FORCE_INLINE auto operator()( this Self&& self, S&& s )
+        {
+                return on( (S&&) s, ( (Self&&) self )._sch, ( (Self&&) self )._closure );
+        }
+};
+
+/// `Sch`, except that `schedule()` takes no notice of a stop request.
+template < scheduler Sch >
+struct _unstoppable_sched
+{
+        using scheduler_concept = scheduler_tag;
+
+        ECOR_NO_UNIQUE_ADDRESS Sch _sch;
+
+        [[nodiscard]] auto schedule()
+        {
+                return unstoppable( ecor::schedule( _sch ) );
+        }
+
+        template < typename Q, typename... Args >
+                requires( _has_query< Sch, Q, Args... > )
+        [[nodiscard]] decltype( auto ) query( Q tag, Args const&... args ) const
+            noexcept( noexcept( _sch.query( tag, args... ) ) )
+        {
+                return _sch.query( tag, args... );
+        }
+
+        friend bool
+        operator==( _unstoppable_sched const&, _unstoppable_sched const& ) noexcept = default;
+};
+
+/// The destination of `affine`: the scheduler the operation was started on, reached whatever stop
+/// is requested.
+struct _to_start_unstoppable
+{
+        template < typename Env >
+        static consteval void _check()
+        {
+                _to_start::_check< Env >();
+                static_assert(
+                    std::same_as<
+                        _sender_completions_t<
+                            _schedule_type< _destination_t< _to_start_unstoppable, Env > >,
+                            Env >,
+                        completion_signatures< set_value_t() > >,
+                    "affine() needs a start scheduler whose schedule() cannot fail" );
+        }
+
+        template < typename Env >
+                requires std::invocable< get_start_scheduler_t, Env const& >
+        auto operator()( Env const& env ) const noexcept
+        {
+                return _unstoppable_sched{ get_start_scheduler( env ) };
+        }
+};
+
+/// P2300's `affine`: completes as the sender before it does, but always on the scheduler it was
+/// started on, whatever stop is requested. The completion is kept as in `continues_on`. A sender
+/// that completes there anyway says so with a member `affine()`, whose result is used instead. For
+/// any other, the receiver's environment must answer `get_start_scheduler`.
+///
+/// A task needs it for nothing it awaits: it always resumes on its own core.
+///
+/// Usage: `s | ecor::affine`
+inline constexpr struct affine_t : sender_adaptor_closure< affine_t >
+{
+        template < sender S >
+        auto operator()( S s ) const
+        {
+                if constexpr ( requires { std::move( s ).affine(); } )
+                        return std::move( s ).affine();
+                else
+                        return _continues_on< S, _to_start_unstoppable >{ std::move( s ), {} };
+        }
+
+} affine{};
 
 /// Turns the one value `T` of `S` into `std::optional< T >`, and a stop of `S` into an empty
 /// optional; errors pass through. `S` sees the receiver's environment unchanged.
@@ -7098,7 +8195,7 @@ struct _exit_sender
 /// intended to be used directly — use `task_holder` instead.
 ///
 template < task_config CFG = task_default_cfg >
-struct _task_holder_base : _reschedulable, private _stop_source_env< true >
+struct _task_holder_base : _reschedulable
 {
         using _task_t = task< void, CFG >;
 
@@ -7138,6 +8235,9 @@ struct _task_holder_base : _reschedulable, private _stop_source_env< true >
 
 private:
         friend schedulable;
+
+        using _env = _owner_env< _task_holder_base, true >;
+        friend _env;
 
         template < typename R, typename Owner >
         friend struct _exit_op;
@@ -7190,14 +8290,15 @@ private:
                         _holder->_reschedule();
                 }
 
-                [[nodiscard]] stop_token_env< inplace_stop_token > get_env() const noexcept
+                [[nodiscard]] _env get_env() const noexcept
                 {
-                        return _holder->_env_of();
+                        return { _holder };
                 }
         };
 
         using _op_t = connect_type< _task_t, _recv >;
 
+        inplace_stop_source                    _stop_src;
         _make_fn                               _make;
         ll_source< unit, set_value_t() >       _done_src;
         std::optional< _call_result< _op_t > > _op;
@@ -7438,6 +8539,11 @@ struct _async_arena_core_base : _reschedulable
                 void set_stopped() const noexcept
                 {
                         _core->_on_destroy_complete();
+                }
+
+                [[nodiscard]] _owner_env< _async_arena_core_base, false > get_env() const noexcept
+                {
+                        return { _core };
                 }
         };
 };
@@ -10200,12 +11306,18 @@ struct _pump_call_base< Sigs, false > : _reschedulable
 
 /// Everything a pump's handler receiver reaches: the call half and the stop source.
 template < typename Sigs, bool Call, bool Stoppable >
-struct _pump_core : _pump_call_base< Sigs, Call >, _stop_source_env< Stoppable >
+struct _pump_core : _pump_call_base< Sigs, Call >
 {
+        using env_type = _owner_env< _pump_core, Stoppable >;
+
         _pump_core( task_core& core, schedulable::resume_fn resume ) noexcept
           : _pump_call_base< Sigs, Call >( core, resume )
         {
         }
+
+        ECOR_NO_UNIQUE_ADDRESS
+        std::conditional_t< Stoppable, inplace_stop_source, _absent< inplace_stop_source > >
+            _stop_src;
 };
 
 /// Receives the completion of one handler run of a pump over `Core`. `Pump` is the pump when its
@@ -10239,7 +11351,7 @@ struct _pump_handler_recv
 
         [[nodiscard]] typename Core::env_type get_env() const noexcept
         {
-                return p->_env_of();
+                return { p };
         }
 };
 

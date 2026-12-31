@@ -1370,6 +1370,49 @@ ecor::task<void> read_doubled(ecor::task_ctx& ctx, samples& source) {
 }
 ```
 
+## Schedulers - Choosing Where Work Runs
+
+A program with several `task_core`s, such as one for urgent work and one for the rest, can move
+work between them. `core.sched()` is the core's scheduler, and the adaptors are those of P2300:
+
+| Call | What it does |
+|---|---|
+| `schedule(sch)` | completes in its turn on `sch` |
+| `starts_on(sch, s)` | starts `s` on `sch` |
+| `s \| continues_on(sch)` | runs `s` in place and what follows it on `sch` |
+| `on(sch, s)` | runs `s` on `sch`, then comes back to where it was started |
+| `s \| on(sch, adaptor)` | runs `s` in place and `adaptor` on `sch`, then comes back to where `s` completed |
+| `s \| affine` | runs `s` in place, and always completes where it was started |
+
+```cpp
+void erase_flash() {}
+
+ecor::task<void> save(ecor::task_ctx& ctx, ecor::task_core& background) {
+    // The erase runs on `background`, the task resumes on its own core
+    co_await ecor::on(background.sched(), ecor::just() | ecor::then(erase_flash));
+}
+```
+
+Moving to another scheduler means waiting for a turn there. If a stop is requested during that
+wait, the work completes with `set_stopped()` instead of continuing. With `continues_on` and `on`,
+the result of `s` may already be waiting to move, and it is then lost. `affine` ignores a stop
+during that wait, so the result of `s` always arrives.
+
+Results wait inside the operation state, so nothing is allocated. Copying or moving a result there
+must not throw.
+
+> `s | on(sch, adaptor)` needs an `s` that reports where it completes: `schedule`, `continues_on`,
+> `on`, `just` or `read_env`, also with `then` after it. Tasks and event sources do not report it.
+
+> All cores must run on one thread, and a scheduler cannot be used from an interrupt.
+
+> A task's body always runs on the core of its own context: `starts_on(sch, task)` moves only the
+> start of the task.
+
+A sender reads the scheduler it was started on from its receiver's environment with
+`ecor::get_start_scheduler`; a task reads its own with
+`co_await ecor::read_env(ecor::get_start_scheduler)`.
+
 ## Custom Senders
 
 Writing a sender from scratch requires a `sender` struct, an op-state struct, and a `connect`

@@ -1921,6 +1921,76 @@ TEST_CASE( "event_pump - drains a plain queue" )
         ctx.core.run_n( 16 );
 }
 
+namespace
+{
+        struct store_scheduler
+        {
+                std::optional< task_core_scheduler >* result;
+
+                void operator()( task_core_scheduler sch ) const noexcept
+                {
+                        *result = sch;
+                }
+        };
+
+        /// Its sender stores the scheduler that `Query` finds in the pump's environment.
+        template < typename Query >
+        struct scheduler_handler
+        {
+                std::optional< task_core_scheduler >* result;
+
+                auto handle( task_ctx& /*ctx*/, int& /*ev*/ ) const
+                {
+                        return ecor::read_env( Query{} ) | ecor::then( store_scheduler{ result } );
+                }
+        };
+
+        template < typename Query, bool Stoppable >
+        struct scheduler_pump_cfg
+          : pump_default_cfg<
+                task_ctx,
+                decltype( ecor::read_env( Query{} ) | ecor::then( store_scheduler{} ) ) >
+        {
+                static constexpr bool is_stoppable = Stoppable;
+        };
+
+        template < typename Query, bool Stoppable >
+        void check_pump_scheduler()
+        {
+                nd_mem                               mem;
+                task_ctx                             ctx{ mem };
+                async_queue< minimal_cfg, int >      q{ mem };
+                std::optional< task_core_scheduler > result;
+
+                event_pump<
+                    scheduler_pump_cfg< Query, Stoppable >,
+                    async_queue< minimal_cfg, int >,
+                    scheduler_handler< Query > >
+                    p{ ctx, q, scheduler_handler< Query >{ &result } };
+                p.start();
+                CHECK( ctx.core.run_once() );  // the pump parks on the queue
+                CHECK( q.try_push( 1 ) );
+                CHECK( !result );
+
+                CHECK( ctx.core.run_once() );  // the handler runs
+                CHECK( result == ctx.core.sched() );
+
+                CHECK( ctx.core.run_once() );  // the pump parks again
+                CHECK( !ctx.core.run_once() );
+        }
+}  // namespace
+
+TEST_CASE_TEMPLATE(
+    "event_pump - tells its handler's sender which scheduler it runs on",
+    Query,
+    get_scheduler_t,
+    get_start_scheduler_t,
+    get_delegation_scheduler_t )
+{
+        check_pump_scheduler< Query, false >();
+        check_pump_scheduler< Query, true >();
+}
+
 TEST_CASE( "event_pump - stop completes and leaves queued events alone" )
 {
         nd_mem                     mem;

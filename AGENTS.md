@@ -104,6 +104,10 @@ alternatives and measurements go in `doc/plans/` and the code-size skill.
 - **`op_slot` does not see writes into a destroyed coroutine frame**, which lives on the heap.
   Test a task whose receiver destroys its operation over `poison_mem` from `test/util.hpp`,
   which keeps freed blocks filled with a marker.
+- **An adaptor must not read its receiver's environment in `connect()`.** A task connects what it
+  awaits before the receiver knows the task's promise, so the environment can only be read from
+  `start()` on; its type is known earlier. `on` and `affine` look their scheduler up when the
+  sender before them completes.
 
 ## Source comments
 

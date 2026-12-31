@@ -1,5 +1,5 @@
 """What P2300's sender algorithms cost when a task awaits them: `then`, `when_all`, the three `let`
-adaptors, `stopped_as_optional` and `just_stopped`.
+adaptors, `stopped_as_optional`, `just_stopped` and those that move work between schedulers.
 
 A probe is one `task< void >` coroutine that awaits the algorithm `uses` times, every operand
 reading a distinct opaque `ll_source`, so only the algorithm, its operands' operation states and
@@ -14,6 +14,14 @@ Algorithms:
   let_stopped          a stoppable source, a stop turned into `just()`
   stopped_as_optional  a stoppable `uint32_t` source, its value or stop as an optional
   just_stopped         a void source, then `co_await just_stopped()` on a run-time condition
+  schedule             `co_await schedule( sch )`, without a source
+  continues_on         a void source, continued on `sch`
+  starts_on            a void source, started on `sch`
+  on                   `on( sch, src.schedule() )` of a void source
+  on_closure           `just() | on( sch, then( f ) )`, every use with a function of its own
+  affine               a void source piped through `affine`
+
+`sch` is the scheduler of another `task_core`.
 
 Dimensions: algo as above; operands 2 | 4 | 8 for when_all, 1 | 3 for then, 1 otherwise;
 uses 1 | 4; cfg owning for tasks with `promise_owns_operations`, absent for the default task
@@ -24,7 +32,7 @@ from .common import CFGS, TASK_RECV, Probe, cell, cfg_dims, flash_of, key_of, pt
 NAME = 'algo'
 
 ALGOS = ('bare', 'then', 'when_all', 'let_value', 'let_error', 'let_stopped', 'stopped_as_optional',
-         'just_stopped')
+         'just_stopped', 'schedule', 'continues_on', 'starts_on', 'on', 'on_closure', 'affine')
 WHEN_ALL_OPERANDS = (2, 4, 8)
 THENS = (1, 3)
 USES = (1, 4)
@@ -37,6 +45,7 @@ void_src_t& the_void( int );
 err_src_t&  the_err( int );
 stop_src_t& the_stop( int );
 val_src_t&  the_val( int );
+task_core&  the_core();
 '''
 
 
@@ -78,6 +87,21 @@ def awaits(algo, operands, u):
         return [f'co_await the_void( {u} ).schedule();',
                 'if ( now() )',
                 '        co_await ecor::just_stopped();']
+    if algo == 'schedule':
+        return ['co_await ecor::schedule( the_core().sched() );']
+    if algo == 'continues_on':
+        return [f'co_await ( the_void( {u} ).schedule() | '
+                'ecor::continues_on( the_core().sched() ) );']
+    if algo == 'starts_on':
+        return [f'co_await ecor::starts_on( the_core().sched(), the_void( {u} ).schedule() );']
+    if algo == 'on':
+        return [f'co_await ecor::on( the_core().sched(), the_void( {u} ).schedule() );']
+    if algo == 'on_closure':
+        return ['co_await ( ecor::just() | ecor::on( the_core().sched(), ecor::then( [] {',
+                f'                sink( (void*) {u + 1} );',
+                '        } ) ) );']
+    if algo == 'affine':
+        return [f'co_await ( the_void( {u} ).schedule() | ecor::affine );']
     raise ValueError(algo)
 
 
