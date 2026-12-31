@@ -10488,6 +10488,97 @@ TEST_CASE( "inplace_stop_source - basic functionality" )
         CHECK( source.stop_requested() );
 }
 
+namespace
+{
+        struct _stop_fn
+        {
+                std::function< void() >* f;
+
+                void operator()() const noexcept
+                {
+                        ( *f )();
+                }
+        };
+        using _stop_cb = inplace_stop_callback< _stop_fn >;
+}  // namespace
+
+TEST_CASE( "inplace_stop_source - a callback may destroy the source" )
+{
+        op_slot                   slot;
+        std::optional< _stop_cb > cb1, cb2;
+        std::vector< int >        calls;
+        bool                      destroy_second = true;
+
+        auto& source = slot.emplace_from( [] {
+                return inplace_stop_source{};
+        } );
+
+        std::function< void() > on_first = [&] {
+                calls.push_back( 1 );
+                if ( destroy_second )
+                        cb2.reset();
+                cb1.reset();
+                slot.destroy();
+        };
+        std::function< void() > on_second = [&] {
+                calls.push_back( 2 );
+        };
+        std::vector< int > expected = { 1 };
+
+        cb1.emplace( source.get_token(), _stop_fn{ &on_first } );
+        SUBCASE( "the only callback" )
+        {
+        }
+        SUBCASE( "along with another callback" )
+        {
+                cb2.emplace( source.get_token(), _stop_fn{ &on_second } );
+        }
+        SUBCASE( "and the remaining callback still runs" )
+        {
+                cb2.emplace( source.get_token(), _stop_fn{ &on_second } );
+                destroy_second = false;
+                expected       = { 1, 2 };
+        }
+
+        CHECK( source.request_stop() );
+        CHECK_EQ( calls, expected );
+        CHECK( slot.untouched() );
+}
+
+TEST_CASE( "inplace_stop_source - callbacks change the callbacks during the request" )
+{
+        inplace_stop_source       source;
+        std::optional< _stop_cb > cb1, cb2, cb3, late;
+        std::vector< int >        calls;
+
+        std::function< void() > on_late = [&] {
+                calls.push_back( 4 );
+        };
+        std::function< void() > on_first = [&] {
+                calls.push_back( 1 );
+                CHECK( source.stop_requested() );
+                CHECK( !source.request_stop() );
+                cb2.reset();
+                late.emplace( source.get_token(), _stop_fn{ &on_late } );
+                cb1.reset();
+        };
+        std::function< void() > on_second = [&] {
+                calls.push_back( 2 );
+        };
+        std::function< void() > on_third = [&] {
+                calls.push_back( 3 );
+        };
+
+        cb1.emplace( source.get_token(), _stop_fn{ &on_first } );
+        cb2.emplace( source.get_token(), _stop_fn{ &on_second } );
+        cb3.emplace( source.get_token(), _stop_fn{ &on_third } );
+
+        CHECK( source.request_stop() );
+        CHECK_EQ( calls, std::vector< int >{ 1, 4, 3 } );
+        CHECK( !source.request_stop() );
+        CHECK_EQ( calls.size(), 3 );
+}
+
 TEST_CASE( "inplace_stop_token - multiple tokens from same source" )
 {
         inplace_stop_source source;
@@ -17522,6 +17613,1274 @@ TEST_CASE( "inline_scheduler - continues_on, starts_on and on add no wait" )
         CHECK( home.run_once() );
         CHECK( log.values == 3 );
 }
+
+// -----------------------------------------------------------------------
+// simple_counting_scope, and what counting_scope shares with it
+
+using sc_log = std::vector< std::string >;
+
+/// Its start scheduler is `Sch`.
+template < typename Sch >
+struct sc_env
+{
+        Sch                sch;
+        inplace_stop_token token{};
+
+        [[nodiscard]] Sch query( get_start_scheduler_t /*tag*/ ) const noexcept
+        {
+                return sch;
+        }
+
+        [[nodiscard]] inplace_stop_token query( get_stop_token_t /*tag*/ ) const noexcept
+        {
+                return token;
+        }
+};
+
+/// Logs `name` and its completion, and then destroys what is in `slots`.
+template < typename Sch = task_core_scheduler >
+struct sc_recv
+{
+        using receiver_concept = receiver_t;
+
+        sc_log*                 log;
+        std::string             name;
+        Sch                     sch;
+        inplace_stop_token      token{};
+        std::vector< op_slot* > slots{};
+
+        void set_value()
+        {
+                _finish( " value" );
+        }
+
+        void set_error( auto&& /*err*/ )
+        {
+                _finish( " error" );
+        }
+
+        void set_stopped()
+        {
+                _finish( " stopped" );
+        }
+
+        [[nodiscard]] sc_env< Sch > get_env() const noexcept
+        {
+                return { sch, token };
+        }
+
+        void _finish( char const* completion )
+        {
+                log->push_back( name + completion );
+                auto to_destroy = std::move( slots );
+                for ( op_slot* s : to_destroy )
+                        s->destroy();
+        }
+};
+
+template < typename Scope >
+static auto sc_make_scope = [] {
+        return Scope{};
+};
+
+TEST_CASE( "simple_counting_scope - concepts and completion signatures" )
+{
+        using token_t = simple_counting_scope::token;
+        using assoc_t = decltype( std::declval< token_t const& >().try_associate() );
+        using join_t  = decltype( std::declval< simple_counting_scope& >().join() );
+
+        static_assert( scope_association< assoc_t > );
+        static_assert( scope_token< token_t > );
+        static_assert( !scope_association< int > );
+        static_assert( !scope_association< token_t > );
+        static_assert( !scope_token< assoc_t > );
+        static_assert( !std::move_constructible< simple_counting_scope > );
+        static_assert( std::same_as<
+                       decltype( std::declval< token_t const& >().wrap( ecor::just( 1 ) ) ),
+                       _just_value< int >&& > );
+
+        static_assert( sender< join_t > );
+        static_assert( std::same_as<
+                       _sender_completions_t< join_t, sc_env< task_core_scheduler > >,
+                       completion_signatures< set_value_t(), set_stopped_t() > > );
+        static_assert( std::same_as<
+                       _sender_completions_t< join_t, sc_env< inline_scheduler > >,
+                       completion_signatures< set_value_t() > > );
+        static_assert( std::same_as<
+                       _sender_completions_t< join_t, sc_env< co_failing_sched > >,
+                       completion_signatures< set_value_t(), set_error_t( int ) > > );
+}
+
+TEST_CASE_TEMPLATE(
+    "counting scopes - who holds an association",
+    Scope,
+    simple_counting_scope,
+    counting_scope )
+{
+        task_core core;
+        sc_log    log;
+        Scope     scope;
+        auto      token = scope.get_token();
+        auto      op    = scope.join().connect( sc_recv<>{ &log, "join", core.sched() } );
+
+        auto a = token.try_associate();
+        CHECK( a );
+        op.start();
+
+        decltype( a ) none;
+        CHECK( !none );
+        CHECK( !none.try_associate() );
+
+        auto b = std::move( a );
+        CHECK( b );
+        CHECK( !a );  // NOLINT(bugprone-use-after-move)
+        CHECK( !a.try_associate() );
+
+        auto c = b.try_associate();
+        CHECK( c );
+        CHECK( b );
+
+        b = std::move( c );  // releases one of the two
+        CHECK( b );
+        CHECK( !c );  // NOLINT(bugprone-use-after-move)
+        CHECK( core.idle() );
+
+        b = {};
+        CHECK( !b );
+        CHECK( core.run_once() );
+        CHECK( log == sc_log{ "join value" } );
+}
+
+TEST_CASE_TEMPLATE(
+    "counting scopes - a closed or joined scope refuses associations",
+    Scope,
+    simple_counting_scope,
+    counting_scope )
+{
+        task_core core;
+        sc_log    log;
+        Scope     scope;
+        auto      token = scope.get_token();
+        auto      op    = scope.join().connect( sc_recv<>{ &log, "join", core.sched() } );
+
+        SUBCASE( "closed before any" )
+        {
+                scope.close();
+                CHECK( !token.try_associate() );
+        }
+        SUBCASE( "closed with one" )
+        {
+                auto a = token.try_associate();
+                scope.close();
+                CHECK( a );
+                CHECK( !token.try_associate() );
+                CHECK( !a.try_associate() );
+                a = {};
+                op.start();
+                CHECK( log == sc_log{ "join value" } );
+        }
+        SUBCASE( "joined while unused" )
+        {
+                op.start();
+                CHECK( log == sc_log{ "join value" } );
+                CHECK( !token.try_associate() );
+        }
+        SUBCASE( "joined with one, open until then" )
+        {
+                auto a = token.try_associate();
+                op.start();
+                auto b = token.try_associate();
+                CHECK( b );
+                a = {};
+                CHECK( core.idle() );
+                b = {};
+                CHECK( !token.try_associate() );
+                CHECK( core.run_once() );
+                CHECK( log == sc_log{ "join value" } );
+        }
+        SUBCASE( "closed while joining" )
+        {
+                auto a = token.try_associate();
+                op.start();
+                scope.close();
+                CHECK( !token.try_associate() );
+                CHECK( core.idle() );
+                a = {};
+                CHECK( core.run_once() );
+                CHECK( log == sc_log{ "join value" } );
+        }
+        CHECK( core.idle() );
+}
+
+TEST_CASE_TEMPLATE(
+    "counting scopes - join completes inside start() when nothing is running",
+    Scope,
+    simple_counting_scope,
+    counting_scope )
+{
+        task_core core;
+        sc_log    log;
+        Scope     scope;
+
+        SUBCASE( "never used" )
+        {
+        }
+        SUBCASE( "used, and all released" )
+        {
+                CHECK( scope.get_token().try_associate() );
+        }
+
+        inplace_stop_source stop;
+        stop.request_stop();
+        auto a = scope.join().connect( sc_recv<>{ &log, "a", core.sched(), stop.get_token() } );
+        a.start();
+        CHECK( log == sc_log{ "a value" } );
+
+        auto b = scope.join().connect( sc_recv<>{ &log, "b", core.sched() } );
+        b.start();
+        CHECK( log == sc_log{ "a value", "b value" } );
+        CHECK( core.idle() );
+}
+
+TEST_CASE_TEMPLATE(
+    "counting scopes - every join waits for the last association",
+    Scope,
+    simple_counting_scope,
+    counting_scope )
+{
+        task_core core;
+        sc_log    log;
+        Scope     scope;
+        auto      x = scope.get_token().try_associate();
+        auto      y = scope.get_token().try_associate();
+
+        auto a = scope.join().connect( sc_recv<>{ &log, "a", core.sched() } );
+        auto b = scope.join().connect( sc_recv<>{ &log, "b", core.sched() } );
+        a.start();
+        b.start();
+        CHECK( core.idle() );
+        x = {};
+        CHECK( core.idle() );
+        y = {};
+        CHECK( log.empty() );
+        CHECK( core.run_once() );
+        CHECK( log == sc_log{ "a value" } );
+        CHECK( core.run_once() );
+        CHECK( log == sc_log{ "a value", "b value" } );
+        CHECK( core.idle() );
+}
+
+TEST_CASE_TEMPLATE(
+    "counting scopes - a stop request does not end the wait of join",
+    Scope,
+    simple_counting_scope,
+    counting_scope )
+{
+        task_core           core;
+        sc_log              log;
+        inplace_stop_source stop;
+        Scope               scope;
+        auto                x = scope.get_token().try_associate();
+
+        auto op = scope.join().connect( sc_recv<>{ &log, "join", core.sched(), stop.get_token() } );
+        op.start();
+        stop.request_stop();
+        CHECK( log.empty() );
+        CHECK( core.idle() );
+        CHECK( scope.get_token().try_associate() );
+
+        x = {};
+        CHECK( log.empty() );
+        CHECK( core.run_once() );
+        CHECK( log == sc_log{ "join stopped" } );
+        CHECK( !scope.get_token().try_associate() );
+}
+
+TEST_CASE_TEMPLATE(
+    "counting scopes - join passes on an error of the scheduling operation",
+    Scope,
+    simple_counting_scope,
+    counting_scope )
+{
+        sc_log log;
+        Scope  scope;
+        auto   x = scope.get_token().try_associate();
+
+        auto op = scope.join().connect( sc_recv{ &log, "join", co_failing_sched{ 6 } } );
+        op.start();
+        CHECK( log.empty() );
+        x = {};
+        CHECK( log == sc_log{ "join error" } );
+}
+
+TEST_CASE_TEMPLATE(
+    "counting scopes - refuses more than max_associations",
+    Scope,
+    simple_counting_scope,
+    counting_scope )
+{
+        task_core core;
+        sc_log    log;
+        Scope     scope;
+        auto      token = scope.get_token();
+
+        std::vector< decltype( token.try_associate() ) > all( scope.max_associations );
+        for ( auto& a : all )
+                a = token.try_associate();
+        CHECK( std::ranges::all_of( all, []( auto const& a ) {
+                return static_cast< bool >( a );
+        } ) );
+        CHECK( !token.try_associate() );
+
+        all.pop_back();
+        all.push_back( token.try_associate() );
+        CHECK( all.back() );
+        CHECK( !token.try_associate() );
+
+        all.clear();
+        auto op = scope.join().connect( sc_recv<>{ &log, "join", core.sched() } );
+        op.start();
+        CHECK( log == sc_log{ "join value" } );
+}
+
+TEST_CASE_TEMPLATE(
+    "counting scopes - a join destroyed while it waits is never completed",
+    Scope,
+    simple_counting_scope,
+    counting_scope )
+{
+        task_core core;
+        sc_log    log;
+        op_slot   slot;
+
+        Scope scope;
+        auto  x = scope.get_token().try_associate();
+
+        slot.emplace_from( [&] {
+                    return scope.join().connect( sc_recv<>{ &log, "a", core.sched() } );
+            } )
+            .start();
+        auto b = scope.join().connect( sc_recv<>{ &log, "b", core.sched() } );
+
+        SUBCASE( "the only one" )
+        {
+                slot.destroy();
+                x = {};
+                CHECK( core.idle() );
+                CHECK( log.empty() );
+
+                // Nobody has joined the scope yet
+                CHECK( scope.get_token().try_associate() );
+                b.start();
+                CHECK( log == sc_log{ "b value" } );
+        }
+        SUBCASE( "one of two" )
+        {
+                b.start();
+                slot.destroy();
+                x = {};
+                CHECK( core.run_once() );
+                CHECK( log == sc_log{ "b value" } );
+        }
+        SUBCASE( "after its turn on the scheduler was requested" )
+        {
+                x = {};
+                CHECK( !core.idle() );
+                slot.destroy();
+                CHECK( log.empty() );
+        }
+        CHECK( core.idle() );
+        CHECK( slot.untouched() );
+        CHECK( !scope.get_token().try_associate() );
+}
+
+TEST_CASE_TEMPLATE(
+    "counting scopes - a join's receiver may destroy the operation and the scope",
+    Scope,
+    simple_counting_scope,
+    counting_scope )
+{
+        task_core           core;
+        sc_log              log;
+        inplace_stop_source stop;
+        op_slot             scope_slot;
+        op_slot             a_slot;
+        op_slot             b_slot;
+
+        auto& scope = scope_slot.emplace_from( sc_make_scope< Scope > );
+
+        SUBCASE( "inside start()" )
+        {
+                a_slot
+                    .emplace_from( [&] {
+                            return scope.join().connect(
+                                sc_recv<>{
+                                    &log, "a", core.sched(), {}, { &a_slot, &scope_slot } } );
+                    } )
+                    .start();
+                CHECK( log == sc_log{ "a value" } );
+        }
+        SUBCASE( "on the scheduler" )
+        {
+                auto x = scope.get_token().try_associate();
+                a_slot
+                    .emplace_from( [&] {
+                            return scope.join().connect(
+                                sc_recv<>{
+                                    &log,
+                                    "a",
+                                    core.sched(),
+                                    stop.get_token(),
+                                    { &scope_slot, &a_slot } } );
+                    } )
+                    .start();
+                x = {};
+                SUBCASE( "with a value" )
+                {
+                        CHECK( core.run_once() );
+                        CHECK( log == sc_log{ "a value" } );
+                }
+                SUBCASE( "stopped" )
+                {
+                        stop.request_stop();
+                        CHECK( core.run_once() );
+                        CHECK( log == sc_log{ "a stopped" } );
+                }
+        }
+        SUBCASE( "inside the release of the last association, with another join waiting" )
+        {
+                auto  x = scope.get_token().try_associate();
+                auto& b = b_slot.emplace_from( [&] {
+                        return scope.join().connect( sc_recv{ &log, "b", inline_scheduler{} } );
+                } );
+                a_slot
+                    .emplace_from( [&] {
+                            return scope.join().connect(
+                                sc_recv{
+                                    &log,
+                                    "a",
+                                    inline_scheduler{},
+                                    {},
+                                    { &scope_slot, &b_slot, &a_slot } } );
+                    } )
+                    .start();
+                b.start();
+                x = {};
+                CHECK( log == sc_log{ "a value" } );
+        }
+        SUBCASE( "inside the release of the last association, with an error" )
+        {
+                auto x = scope.get_token().try_associate();
+                a_slot
+                    .emplace_from( [&] {
+                            return scope.join().connect(
+                                sc_recv{
+                                    &log,
+                                    "a",
+                                    co_failing_sched{ 6 },
+                                    {},
+                                    { &scope_slot, &a_slot } } );
+                    } )
+                    .start();
+                x = {};
+                CHECK( log == sc_log{ "a error" } );
+        }
+        CHECK( core.idle() );
+        CHECK( scope_slot.untouched() );
+        CHECK( a_slot.untouched() );
+}
+
+template < typename CFG >
+static task< void, CFG > sc_joins( task_ctx& /*ctx*/, simple_counting_scope& scope, sc_log& log )
+{
+        log.push_back( "waits" );
+        co_await scope.join();
+        log.push_back( "joined" );
+}
+
+TEST_CASE_TEMPLATE(
+    "simple_counting_scope - a task awaits join",
+    CFG,
+    task_default_cfg,
+    _owning_cfg )
+{
+        poison_mem            mem;
+        task_ctx              ctx{ mem };
+        sc_log                log;
+        op_slot               slot;
+        simple_counting_scope scope;
+        auto                  x = scope.get_token().try_associate();
+
+        slot.emplace_from( [&] {
+                    return sc_joins< CFG >( ctx, scope, log )
+                        .connect( self_destroying_recv{ &log, &slot } );
+            } )
+            .start();
+        CHECK( ctx.core.run_once() );
+        CHECK( log == sc_log{ "waits" } );
+        CHECK( ctx.core.idle() );
+
+        SUBCASE( "until the last association is gone" )
+        {
+                x = {};
+                CHECK( log == sc_log{ "waits" } );
+                CHECK( ctx.core.run_once() );  // the turn that join() asked for
+                CHECK( ctx.core.run_once() );  // the task goes on
+                CHECK( log == sc_log{ "waits", "joined", "value" } );
+        }
+        SUBCASE( "and is destroyed meanwhile" )
+        {
+                slot.destroy();
+                x = {};
+                CHECK( log == sc_log{ "waits" } );
+
+                auto again = scope.join().connect( sc_recv<>{ &log, "again", ctx.core.sched() } );
+                again.start();
+                CHECK( log == sc_log{ "waits", "again value" } );
+        }
+        CHECK( ctx.core.idle() );
+        CHECK( slot.untouched() );
+        CHECK( mem.all_freed() );
+        CHECK( mem.freed_untouched() );
+}
+
+// -----------------------------------------------------------------------
+// counting_scope
+
+struct cs_op_base
+{
+        virtual void value( int& v )        = 0;
+        virtual void error( std::string e ) = 0;
+        virtual void stop()                 = 0;
+
+protected:
+        ~cs_op_base() = default;
+};
+
+/// The operation that waits, for the test to complete.
+struct cs_ctl
+{
+        cs_op_base* op     = nullptr;
+        int         starts = 0;
+};
+
+/// Work that waits until the test completes it. When its receiver can be stopped, a stop request
+/// completes it at once.
+struct cs_work
+{
+        using sender_concept = sender_t;
+
+        template < typename Env >
+        static constexpr bool _stoppable = !unstoppable_token< _stop_token_of_t< Env > >;
+
+        template < typename Env >
+        auto get_completion_signatures( Env&& /*env*/ ) const noexcept
+        {
+                using sigs_t =
+                    completion_signatures< set_value_t( int& ), set_error_t( std::string ) >;
+                if constexpr ( _stoppable< Env > )
+                        return _sigs_merge_t< sigs_t, completion_signatures< set_stopped_t() > >{};
+                else
+                        return sigs_t{};
+        }
+
+        template < typename R >
+        struct op_t final : cs_op_base
+        {
+                using operation_state_concept = operation_state_t;
+
+                struct on_stop
+                {
+                        op_t* op;
+
+                        void operator()() const noexcept
+                        {
+                                op->stop();
+                        }
+                };
+
+                op_t( cs_ctl* c, R r )
+                  : ctl( c )
+                  , recv( std::move( r ) )
+                {
+                }
+
+                op_t( op_t const& )            = delete;
+                op_t& operator=( op_t const& ) = delete;
+
+                ~op_t()
+                {
+                        if ( ctl->op == this )
+                                ctl->op = nullptr;
+                }
+
+                void start()
+                {
+                        ++ctl->starts;
+                        ctl->op = this;
+                        if constexpr ( _stoppable< env_type< R > > ) {
+                                inplace_stop_token token = get_stop_token( ecor::get_env( recv ) );
+                                CHECK( token.stop_possible() );
+                                if ( token.stop_requested() )
+                                        stop();
+                                else
+                                        cb.emplace( token, on_stop{ this } );
+                        }
+                }
+
+                void value( int& v ) override
+                {
+                        finish();
+                        recv.set_value( v );
+                }
+
+                void error( std::string e ) override
+                {
+                        finish();
+                        recv.set_error( std::move( e ) );
+                }
+
+                void stop() override
+                {
+                        finish();
+                        if constexpr ( _stoppable< env_type< R > > )
+                                recv.set_stopped();
+                }
+
+                void finish()
+                {
+                        cb.reset();
+                        ctl->op = nullptr;
+                }
+
+                cs_ctl*                                           ctl;
+                R                                                 recv;
+                std::optional< inplace_stop_callback< on_stop > > cb;
+        };
+
+        template < receiver R >
+        op_t< R > connect( R r ) const
+        {
+                return { ctl, std::move( r ) };
+        }
+
+        cs_ctl* ctl;
+};
+
+/// Logs its completion, with the address of a value, and then destroys what is in `slots`.
+template < typename Env >
+struct cs_recv
+{
+        using receiver_concept = receiver_t;
+
+        sc_log*                 log;
+        Env                     env{};
+        int**                   value = nullptr;
+        std::vector< op_slot* > slots{};
+
+        void set_value( int& v )
+        {
+                if ( value )
+                        *value = &v;
+                _finish( "value" );
+        }
+
+        void set_value()
+        {
+                _finish( "value" );
+        }
+
+        void set_error( std::string const& e )
+        {
+                _finish( "error " + e );
+        }
+
+        void set_error( task_error /*e*/ )
+        {
+                _finish( "task error" );
+        }
+
+        void set_stopped()
+        {
+                _finish( "stopped" );
+        }
+
+        [[nodiscard]] Env get_env() const noexcept
+        {
+                return env;
+        }
+
+        void _finish( std::string completion )
+        {
+                log->push_back( std::move( completion ) );
+                auto to_destroy = std::move( slots );
+                for ( op_slot* s : to_destroy )
+                        s->destroy();
+        }
+};
+
+using cs_stop_env = stop_token_env< inplace_stop_token >;
+
+static auto cs_wrap( counting_scope& scope, cs_ctl& ctl )
+{
+        return scope.get_token().wrap( cs_work{ &ctl } );
+}
+
+TEST_CASE( "counting_scope - concepts and completion signatures" )
+{
+        using token_t   = counting_scope::token;
+        using assoc_t   = decltype( std::declval< token_t const& >().try_associate() );
+        using wrapped_t = decltype( std::declval< token_t const& >().wrap( cs_work{} ) );
+        using join_t    = decltype( std::declval< counting_scope& >().join() );
+        using sigs_t    = completion_signatures<
+            set_value_t( int& ),
+            set_error_t( std::string ),
+            set_stopped_t() >;
+
+        static_assert( scope_association< assoc_t > );
+        static_assert( scope_token< token_t > );
+        static_assert( !std::move_constructible< counting_scope > );
+        static_assert(
+            counting_scope::max_associations == simple_counting_scope::max_associations );
+
+        static_assert( sender< wrapped_t > );
+        static_assert( std::same_as< _sender_completions_t< wrapped_t, empty_env >, sigs_t > );
+        static_assert( std::same_as< _sender_completions_t< wrapped_t, cs_stop_env >, sigs_t > );
+        static_assert( std::same_as<
+                       _sender_completions_t< join_t, sc_env< inline_scheduler > >,
+                       completion_signatures< set_value_t() > > );
+
+        // Nothing is added around work whose receiver cannot be stopped, but the scope's token
+        using plain_recv_t = cs_recv< empty_env >;
+        static_assert( std::same_as<
+                       connect_type< wrapped_t, plain_recv_t >,
+                       connect_type< cs_work, wrapped_t::_recv< plain_recv_t > > > );
+        static_assert(
+            sizeof( wrapped_t::_recv< plain_recv_t > ) ==
+            sizeof( plain_recv_t ) + sizeof( inplace_stop_token ) );
+}
+
+/// Copying it may throw, moving it does not.
+struct cs_throwing_copy : cs_work
+{
+        cs_throwing_copy( cs_throwing_copy const& ) noexcept( false );
+        cs_throwing_copy( cs_throwing_copy&& ) noexcept = default;
+};
+
+TEST_CASE( "counting_scope - wrap() throws only what copying the sender throws" )
+{
+        using token_t = counting_scope::token;
+        static_assert( noexcept(
+            std::declval< token_t const& >().wrap( std::declval< cs_throwing_copy >() ) ) );
+        static_assert( !noexcept(
+            std::declval< token_t const& >().wrap( std::declval< cs_throwing_copy& >() ) ) );
+}
+
+TEST_CASE( "counting_scope - a wrapped sender completes where the sender does" )
+{
+        task_core      core;
+        counting_scope scope;
+        auto           s = scope.get_token().wrap( ecor::schedule( core.sched() ) );
+        CHECK( get_completion_scheduler< set_value_t >( ecor::get_env( s ) ) == core.sched() );
+}
+
+struct cs_sched_env
+{
+        task_core_scheduler sch;
+
+        [[nodiscard]] task_core_scheduler query( get_start_scheduler_t /*tag*/ ) const noexcept
+        {
+                return sch;
+        }
+};
+
+struct cs_const_env_recv : cs_recv< cs_stop_env >
+{
+        // NOLINTNEXTLINE(readability-const-return-type)
+        [[nodiscard]] cs_stop_env const get_env() const noexcept
+        {
+                return env;
+        }
+};
+
+TEST_CASE( "counting_scope - the work gets the environment its signatures were computed for" )
+{
+        using wrapped_t = _stop_when< cs_work >;
+        using child_r_t = _stop_when_op< cs_work, cs_const_env_recv >::_child_r;
+        static_assert( std::same_as< env_type< cs_const_env_recv >, cs_stop_env const > );
+        static_assert( std::same_as<
+                       env_type< child_r_t >,
+                       wrapped_t::_env_t< env_type< cs_const_env_recv > > > );
+}
+
+TEST_CASE( "counting_scope - the work sees the rest of the receiver's environment" )
+{
+        task_core             core;
+        sc_log                log;
+        counting_scope        scope;
+        simple_counting_scope inner;
+        auto                  x = inner.get_token().try_associate();
+
+        auto check = [&]< typename Env >( Env env ) {
+                auto op =
+                    scope.get_token().wrap( inner.join() ).connect( cs_recv< Env >{ &log, env } );
+                op.start();
+                x = {};
+                CHECK( log.empty() );
+                CHECK( core.run_once() );
+                CHECK( log == sc_log{ "value" } );
+        };
+        SUBCASE( "receiver that cannot be stopped" )
+        {
+                check( cs_sched_env{ core.sched() } );
+        }
+        SUBCASE( "receiver that can" )
+        {
+                check( sc_env< task_core_scheduler >{ core.sched() } );
+        }
+        CHECK( core.idle() );
+}
+
+TEST_CASE( "counting_scope - request_stop() stops work whose receiver cannot be stopped" )
+{
+        cs_ctl         ctl;
+        sc_log         log;
+        counting_scope scope;
+
+        auto op = cs_wrap( scope, ctl ).connect( cs_recv< empty_env >{ &log } );
+        op.start();
+        CHECK( ctl.op );
+        CHECK( log.empty() );
+
+        scope.request_stop();
+        CHECK( log == sc_log{ "stopped" } );
+        scope.request_stop();
+        CHECK( log == sc_log{ "stopped" } );
+}
+
+TEST_CASE( "counting_scope - the scope and the receiver can both stop the work" )
+{
+        cs_ctl              ctl;
+        sc_log              log;
+        inplace_stop_source stop;
+        counting_scope      scope;
+
+        auto op =
+            cs_wrap( scope, ctl ).connect( cs_recv< cs_stop_env >{ &log, { stop.get_token() } } );
+        op.start();
+        CHECK( ctl.op );
+        CHECK( log.empty() );
+
+        SUBCASE( "the scope" )
+        {
+                scope.request_stop();
+        }
+        SUBCASE( "the receiver" )
+        {
+                stop.request_stop();
+        }
+        SUBCASE( "the scope, then the receiver" )
+        {
+                scope.request_stop();
+                CHECK( log == sc_log{ "stopped" } );
+                stop.request_stop();
+        }
+        SUBCASE( "the receiver, then the scope" )
+        {
+                stop.request_stop();
+                CHECK( log == sc_log{ "stopped" } );
+                scope.request_stop();
+        }
+        CHECK( log == sc_log{ "stopped" } );
+}
+
+TEST_CASE( "counting_scope - work started after a stop request is stopped at once" )
+{
+        cs_ctl              ctl;
+        sc_log              log;
+        inplace_stop_source stop;
+        counting_scope      scope;
+
+        SUBCASE( "of the scope, with a receiver that cannot be stopped" )
+        {
+                auto op = cs_wrap( scope, ctl ).connect( cs_recv< empty_env >{ &log } );
+                scope.request_stop();
+                CHECK( log.empty() );
+                op.start();
+        }
+        SUBCASE( "with one that can" )
+        {
+                auto op = cs_wrap( scope, ctl )
+                              .connect( cs_recv< cs_stop_env >{ &log, { stop.get_token() } } );
+                SUBCASE( "of the scope" )
+                {
+                        scope.request_stop();
+                }
+                SUBCASE( "of the receiver" )
+                {
+                        stop.request_stop();
+                }
+                SUBCASE( "of both" )
+                {
+                        scope.request_stop();
+                        stop.request_stop();
+                }
+                CHECK( log.empty() );
+                op.start();
+        }
+        CHECK( ctl.starts == 1 );
+        CHECK( log == sc_log{ "stopped" } );
+}
+
+template < typename Env >
+static void cs_check_result( Env env, inplace_stop_source& stop )
+{
+        cs_ctl         ctl;
+        sc_log         log;
+        counting_scope scope;
+        int            v    = 7;
+        int*           seen = nullptr;
+
+        auto op = cs_wrap( scope, ctl ).connect( cs_recv< Env >{ &log, env, &seen } );
+        op.start();
+        REQUIRE( ctl.op );
+
+        sc_log expected;
+        SUBCASE( "a value" )
+        {
+                ctl.op->value( v );
+                CHECK( seen == &v );
+                expected = { "value" };
+        }
+        SUBCASE( "an error" )
+        {
+                ctl.op->error( "e" );
+                expected = { "error e" };
+        }
+        CHECK( log == expected );
+        scope.request_stop();
+        stop.request_stop();
+        CHECK( log == expected );
+}
+
+TEST_CASE( "counting_scope - the result arrives unchanged, and no stop follows it" )
+{
+        inplace_stop_source stop;
+        SUBCASE( "receiver that cannot be stopped" )
+        {
+                cs_check_result( empty_env{}, stop );
+        }
+        SUBCASE( "receiver that can" )
+        {
+                cs_check_result( cs_stop_env{ stop.get_token() }, stop );
+        }
+}
+
+/// Can be stopped, though nobody does, and counts the callbacks registered with it.
+struct cs_counting_token
+{
+        template < typename F >
+        struct callback_type
+        {
+                explicit callback_type( cs_counting_token t, auto&& /*f*/ ) noexcept
+                  : live( t.live )
+                {
+                        ++*live;
+                }
+
+                callback_type( callback_type const& )            = delete;
+                callback_type& operator=( callback_type const& ) = delete;
+
+                ~callback_type()
+                {
+                        --*live;
+                }
+
+                int* live;
+        };
+
+        [[nodiscard]] static bool stop_requested() noexcept
+        {
+                return false;
+        }
+
+        [[nodiscard]] static bool stop_possible() noexcept
+        {
+                return true;
+        }
+
+        bool operator==( cs_counting_token const& ) const noexcept = default;
+
+        int* live = nullptr;
+};
+
+/// Logs how many callbacks its token has when it is completed.
+struct cs_counting_recv
+{
+        using receiver_concept = receiver_t;
+
+        std::vector< int >* at_completion;
+        cs_counting_token   token;
+
+        void set_value( int& /*v*/ )
+        {
+                at_completion->push_back( *token.live );
+        }
+
+        void set_error( std::string const& /*e*/ )
+        {
+                at_completion->push_back( *token.live );
+        }
+
+        void set_stopped()
+        {
+                at_completion->push_back( *token.live );
+        }
+
+        [[nodiscard]] stop_token_env< cs_counting_token > get_env() const noexcept
+        {
+                return { token };
+        }
+};
+
+TEST_CASE( "counting_scope - no callback is left on the receiver's token when it completes" )
+{
+        cs_ctl             ctl;
+        std::vector< int > at_completion;
+        int                live = 0;
+        int                v    = 7;
+        counting_scope     scope;
+
+        auto op = cs_wrap( scope, ctl ).connect( cs_counting_recv{ &at_completion, { &live } } );
+        CHECK( live == 0 );
+        op.start();
+        CHECK( live == 1 );
+
+        SUBCASE( "with a value" )
+        {
+                ctl.op->value( v );
+        }
+        SUBCASE( "with an error" )
+        {
+                ctl.op->error( "e" );
+        }
+        SUBCASE( "stopped" )
+        {
+                scope.request_stop();
+        }
+        CHECK( at_completion == std::vector< int >{ 0 } );
+}
+
+TEST_CASE( "counting_scope - an operation destroyed early leaves both stop sources" )
+{
+        cs_ctl              ctl;
+        sc_log              log;
+        op_slot             slot;
+        inplace_stop_source stop;
+        counting_scope      scope;
+
+        auto& op = slot.emplace_from( [&] {
+                return cs_wrap( scope, ctl )
+                    .connect( cs_recv< cs_stop_env >{ &log, { stop.get_token() } } );
+        } );
+        SUBCASE( "before start()" )
+        {
+        }
+        SUBCASE( "while it waits" )
+        {
+                op.start();
+        }
+        slot.destroy();
+        scope.request_stop();
+        stop.request_stop();
+        CHECK( log.empty() );
+        CHECK( slot.untouched() );
+}
+
+template < typename Env >
+static void cs_check_destroy( Env env, inplace_stop_source& stop )
+{
+        cs_ctl  ctl;
+        sc_log  log;
+        op_slot slot;
+        op_slot scope_slot;
+        int     v = 7;
+
+        auto& scope = scope_slot.emplace_from( sc_make_scope< counting_scope > );
+        auto& op    = slot.emplace_from( [&] {
+                return cs_wrap( scope, ctl )
+                    .connect( cs_recv< Env >{ &log, env, nullptr, { &slot, &scope_slot } } );
+        } );
+
+        SUBCASE( "with a value" )
+        {
+                op.start();
+                ctl.op->value( v );
+                CHECK( log == sc_log{ "value" } );
+        }
+        SUBCASE( "with an error" )
+        {
+                op.start();
+                ctl.op->error( "e" );
+                CHECK( log == sc_log{ "error e" } );
+        }
+        SUBCASE( "stopped by the scope" )
+        {
+                op.start();
+                scope.request_stop();
+                CHECK( log == sc_log{ "stopped" } );
+        }
+        SUBCASE( "stopped by the scope before start()" )
+        {
+                scope.request_stop();
+                op.start();
+                CHECK( log == sc_log{ "stopped" } );
+        }
+        if constexpr ( !std::same_as< Env, empty_env > ) {
+                SUBCASE( "stopped by the receiver" )
+                {
+                        op.start();
+                        stop.request_stop();
+                        CHECK( log == sc_log{ "stopped" } );
+                }
+                SUBCASE( "stopped by the receiver before start()" )
+                {
+                        stop.request_stop();
+                        op.start();
+                        CHECK( log == sc_log{ "stopped" } );
+                }
+        }
+        stop.request_stop();
+        CHECK( log.size() == 1 );
+        CHECK( slot.untouched() );
+        CHECK( scope_slot.untouched() );
+}
+
+TEST_CASE( "counting_scope - a receiver may destroy the operation and the scope" )
+{
+        inplace_stop_source stop;
+        SUBCASE( "receiver that cannot be stopped" )
+        {
+                cs_check_destroy( empty_env{}, stop );
+        }
+        SUBCASE( "receiver that can" )
+        {
+                cs_check_destroy( cs_stop_env{ stop.get_token() }, stop );
+        }
+}
+
+template < typename CFG >
+static task< void, CFG > cs_task( task_ctx& /*ctx*/, cs_ctl& ctl, sc_log& log )
+{
+        log.push_back( "waits" );
+        co_await ( cs_work{ &ctl } | ecor::let_error( []( std::string const& ) {
+                           return ecor::just_stopped();
+                   } ) );
+        log.push_back( "got a value" );
+}
+
+template < typename CFG, typename Env >
+static void cs_check_task( Env env )
+{
+        poison_mem     mem;
+        task_ctx       ctx{ mem };
+        cs_ctl         ctl;
+        sc_log         log;
+        op_slot        slot;
+        counting_scope scope;
+        int            v = 7;
+
+        slot.emplace_from( [&] {
+                    return scope.get_token()
+                        .wrap( cs_task< CFG >( ctx, ctl, log ) )
+                        .connect( cs_recv< Env >{ &log, env, nullptr, { &slot } } );
+            } )
+            .start();
+        CHECK( ctx.core.run_once() );
+        CHECK( ctx.core.idle() );
+        CHECK( log == sc_log{ "waits" } );
+
+        SUBCASE( "stopped" )
+        {
+                scope.request_stop();
+                CHECK( ctx.core.idle() );
+                CHECK( log == sc_log{ "waits", "stopped" } );
+        }
+        SUBCASE( "finished" )
+        {
+                REQUIRE( ctl.op );
+                ctl.op->value( v );
+                CHECK( ctx.core.run_once() );
+                CHECK( ctx.core.idle() );
+                CHECK( log == sc_log{ "waits", "got a value", "value" } );
+                scope.request_stop();
+                CHECK( log.size() == 3 );
+        }
+        CHECK( slot.untouched() );
+        CHECK( mem.all_freed() );
+        CHECK( mem.freed_untouched() );
+}
+
+TEST_CASE_TEMPLATE( "counting_scope - a task in the scope", CFG, task_default_cfg, _owning_cfg )
+{
+        inplace_stop_source stop;
+        SUBCASE( "receiver that cannot be stopped" )
+        {
+                cs_check_task< CFG >( empty_env{} );
+        }
+        SUBCASE( "receiver that can" )
+        {
+                cs_check_task< CFG >( cs_stop_env{ stop.get_token() } );
+        }
+}
+
+TEST_CASE( "counting_scope - join waits for the associations of stopped work" )
+{
+        task_core      core;
+        cs_ctl         ctl_a, ctl_b;
+        sc_log         log, join_log;
+        counting_scope scope;
+        auto           token = scope.get_token();
+
+        auto x = token.try_associate();
+        auto y = token.try_associate();
+        auto a = cs_wrap( scope, ctl_a ).connect( cs_recv< empty_env >{ &log } );
+        auto b = cs_wrap( scope, ctl_b ).connect( cs_recv< empty_env >{ &log } );
+        a.start();
+        b.start();
+        auto join = scope.join().connect( sc_recv<>{ &join_log, "join", core.sched() } );
+        join.start();
+
+        scope.request_stop();
+        CHECK( log == sc_log{ "stopped", "stopped" } );
+        CHECK( core.idle() );
+
+        x = {};
+        CHECK( core.idle() );
+        y = {};
+        CHECK( join_log.empty() );
+        CHECK( core.run_once() );
+        CHECK( join_log == sc_log{ "join value" } );
+        CHECK( core.idle() );
+}
+
+TEST_CASE( "counting_scope - request_stop() leaves the scope open" )
+{
+        task_core      core;
+        sc_log         log;
+        counting_scope scope;
+        auto           token = scope.get_token();
+
+        scope.request_stop();
+        CHECK( token.try_associate() );
+        scope.close();
+        CHECK( !token.try_associate() );
+
+        auto join = scope.join().connect( sc_recv<>{ &log, "join", core.sched() } );
+        join.start();
+        CHECK( log == sc_log{ "join value" } );
+}
+
 
 // -----------------------------------------------------------------------
 // Concept tests: sender, receiver, receiver_for, receiver_for_sigs

@@ -378,6 +378,29 @@ struct _call_result
         T value;
 };
 
+/// Generic node for type-erased linked lists: every node is of this one type and carries a
+/// callback. A specific node inherits from it and passes the callback written for that node, which
+/// is why the callback can always `static_cast` the `_fn_node&` it gets to the derived type.
+struct _fn_node : zll::ll_base< _fn_node >
+{
+        using fn = void ( * )( _fn_node& );
+
+        explicit _fn_node( fn f ) noexcept
+          : _fn( f )
+        {
+        }
+
+        ECOR_FORCE_INLINE void _call()
+        {
+                _fn( *this );
+        }
+
+protected:
+        ~_fn_node() = default;
+
+        fn _fn;
+};
+
 /// Typed view over a list of `Link` nodes that holds only `T`s, restoring `T` at the API
 /// boundary while every list over `Link` shares one instance of the list code. Each list is
 /// homogeneous by construction, so the downcasts are sound.
@@ -2152,22 +2175,18 @@ struct inplace_stop_callback;
 
 struct inplace_stop_source;
 
-struct _inplace_stop_callback_base : zll::ll_base< _inplace_stop_callback_base >
+struct _inplace_stop_callback_base : _fn_node
 {
-        /// Runs the callback this node belongs to.
-        void ( *_execute )( _inplace_stop_callback_base& );
+        /// What the function that runs the callback gets, to be cast to the derived type.
+        using node_t = _fn_node;
+
+        using _fn_node::_fn_node;
 
         /// Registers with `src`, or runs the callback at once when `src` has already been asked
         /// to stop. A null `src`, a token without a source, registers nothing.
         ECOR_NOINLINE inline void _register( inplace_stop_source const* src );
 
 protected:
-        explicit _inplace_stop_callback_base(
-            void ( *execute )( _inplace_stop_callback_base& ) ) noexcept
-          : _execute( execute )
-        {
-        }
-
         ~_inplace_stop_callback_base() = default;
 };
 
@@ -2204,17 +2223,19 @@ struct inplace_stop_source
         /// Request a stop. This sets the internal state to indicate that a stop has been requested,
         /// and invokes all registered callbacks. Returns true if this call successfully requested a
         /// stop, or false if a stop had already been requested.
+        ///
+        /// A callback may destroy this source, itself and any other callback.
         bool request_stop()
         {
                 if ( _stopped )
                         return false;
                 _stopped = true;
 
-                while ( !_callbacks.empty() ) {
-                        auto& cb = _callbacks.front();
-                        cb._execute( cb );
-                        if ( !_callbacks.empty() && &_callbacks.front() == &cb )
-                                zll::detach( cb );
+                auto callbacks = std::move( _callbacks );
+                while ( !callbacks.empty() ) {
+                        auto& cb = callbacks.front();
+                        callbacks.detach_front();
+                        cb._call();
                 }
 
                 return true;
@@ -2224,7 +2245,7 @@ private:
         bool _stopped = false;
 
         // XXX: veve oficially hates that standard requires this to be mutable
-        mutable zll::ll_list< _inplace_stop_callback_base > _callbacks;
+        mutable zll::ll_list< _inplace_stop_callback_base::node_t > _callbacks;
 
         template < typename CallbackFn >
         friend struct inplace_stop_callback;
@@ -2236,7 +2257,7 @@ void _inplace_stop_callback_base::_register( inplace_stop_source const* src )
         if ( !src )
                 return;
         if ( src->stop_requested() )
-                _execute( *this );
+                _call();
         else
                 src->_callbacks.link_back( *this );
 }
@@ -2326,7 +2347,7 @@ struct inplace_stop_callback final : _inplace_stop_callback_base
         inplace_stop_callback& operator=( inplace_stop_callback&& )      = delete;
         inplace_stop_callback& operator=( inplace_stop_callback const& ) = delete;
 
-        static void _run( _inplace_stop_callback_base& self )
+        static void _run( _inplace_stop_callback_base::node_t& self )
         {
                 ( (CallbackFn&&) static_cast< inplace_stop_callback& >( self )._callback_fn )();
         }
@@ -2420,6 +2441,12 @@ struct _ll_link : zll::ll_base< _ll_link >
         ECOR_NOINLINE void _link() noexcept
         {
                 _list.link_back( *this );
+        }
+
+        /// Does nothing when it is not in the list.
+        void _unlink() noexcept
+        {
+                zll::detach( *this );
         }
 
 protected:
@@ -3782,7 +3809,7 @@ private:
 
                 void operator()() const
                 {
-                        zll::detach( static_cast< _ll_link& >( *self ) );
+                        self->_unlink();
                         self->_complete( *self, nullptr );
                 }
         };
@@ -4159,28 +4186,30 @@ struct _owner_env
 /// function with the item; `_resume_of< D >` is such a function for a type `D` with a member
 /// `_resume()`. Enqueue items into `task_core` via `reschedule()`.
 ///
-struct schedulable : zll::ll_base< schedulable >
+struct schedulable : _fn_node
 {
-        using resume_fn = void ( * )( schedulable& );
+        /// What a resume function gets, to be cast to the type derived from `schedulable`.
+        using node_t    = _fn_node;
+        using resume_fn = node_t::fn;
 
-        explicit schedulable( resume_fn resume ) noexcept
-          : _resume_fn( resume )
-        {
-        }
+        using _fn_node::_fn_node;
 
         void resume()
         {
-                _resume_fn( *this );
+                _call();
         }
 
         template < typename D >
-        static void _resume_of( schedulable& item )
+        static void _resume_of( node_t& item )
         {
                 static_cast< D& >( item )._resume();
         }
 
 protected:
-        resume_fn _resume_fn;
+        void _resume_with( resume_fn resume ) noexcept
+        {
+                _fn = resume;
+        }
 };
 
 /// Maintains a list of ready tasks that can be resumed. Used by the library to re-schedule woken-up
@@ -4198,7 +4227,7 @@ struct task_core
                         return false;
                 auto& t = _ready_tasks.front();
                 _ready_tasks.detach_front();
-                t.resume();
+                t._call();
                 return true;
         }
 
@@ -4230,10 +4259,10 @@ struct task_core
         }
 
 private:
-        zll::ll_list< schedulable > _ready_tasks;
+        zll::ll_list< schedulable::node_t > _ready_tasks;
 };
 
-/// A schedulable that puts itself back on its core's ready list.
+/// A schedulable that puts itself on its core's ready list and takes itself off.
 struct _reschedulable : schedulable
 {
         _reschedulable( task_core& core, resume_fn resume ) noexcept
@@ -4245,6 +4274,17 @@ struct _reschedulable : schedulable
         ECOR_NOINLINE void _reschedule() noexcept
         {
                 _core.reschedule( *this );
+        }
+
+        /// Does nothing when it is not on the ready list.
+        void _unschedule() noexcept
+        {
+                zll::detach< node_t >( *this );
+        }
+
+        [[nodiscard]] bool _scheduled() noexcept
+        {
+                return !zll::detached< node_t >( *this );
         }
 
         task_core& _core;
@@ -5487,7 +5527,7 @@ struct _promise_type
                         return &schedulable::_resume_of< _promise_type >;
         }
 
-        static void _resume_from_node( schedulable& node )
+        static void _resume_from_node( schedulable::node_t& node )
         {
                 std::coroutine_handle< _promise_type >::from_address(
                     static_cast< _promise_sched_node& >( node )._coro.address() )
@@ -7472,6 +7512,11 @@ struct _to_given
         }
 };
 
+/// The ways `schedule()` on `Sch` can end other than with its value.
+template < typename Sch, typename Env >
+using _schedule_failures_t =
+    _filter_out_t< set_value_t, _sender_completions_t< _schedule_type< Sch >, Env > >;
+
 /// The scheduler that `To` names for a receiver with the environment `Env`.
 template < typename To, typename Env >
 using _destination_t = std::invoke_result_t< To const&, std::remove_cvref_t< Env > const& >;
@@ -7631,11 +7676,7 @@ struct _continues_on
         template < typename Env >
         using _completions = _sigs_merge_t<
             _pred_sigs_t< Env >,
-            _filter_out_t<
-                set_value_t,
-                _sender_completions_t<
-                    _schedule_type< _destination_t< To, Env > >,
-                    std::remove_cvref_t< Env > > > >;
+            _schedule_failures_t< _destination_t< To, Env >, std::remove_cvref_t< Env > > >;
 
         template < typename Env >
         auto get_completion_signatures( Env&& /*env*/ ) noexcept
@@ -7841,9 +7882,7 @@ struct _starts_on
         template < typename Env >
         using _completions = _sigs_merge_t<
             _sender_completions_t< S, _started_on_env< std::remove_cvref_t< Env >, Sch > >,
-            _filter_out_t<
-                set_value_t,
-                _sender_completions_t< _schedule_type< Sch >, std::remove_cvref_t< Env > > > >;
+            _schedule_failures_t< Sch, std::remove_cvref_t< Env > > >;
 
         template < typename Env >
         _completions< Env > get_completion_signatures( Env&& /*env*/ ) noexcept
@@ -8262,7 +8301,7 @@ private:
                         } );
                         // A `stop()` sender that the factory started has scheduled the holder, and
                         // that step would destroy the task.
-                        zll::detach( static_cast< schedulable& >( *this ) );
+                        _unschedule();
                         _op->value.start();
                 }
         }
@@ -8415,6 +8454,521 @@ struct _wait_until_stopped
 inline constexpr _wait_until_stopped wait_until_stopped{};
 
 /// -------------------------------------------------------------------------------
+/// Scopes — waiting for work that is still running
+
+/// P2300's `scope_association`: an object that may hold one association with a scope, and releases
+/// it when it is destroyed or assigned over. It converts to `true` while it holds one.
+/// `try_associate()` asks the same scope for another; the result is empty when the scope refuses or
+/// this object holds none.
+template < typename A >
+concept scope_association = std::movable< A > && std::is_nothrow_move_constructible_v< A > &&
+                            std::is_nothrow_move_assignable_v< A > &&
+                            std::default_initializable< A > && requires( A const a ) {
+                                    { static_cast< bool >( a ) } noexcept;
+                                    { a.try_associate() } -> std::same_as< A >;
+                            };
+
+/// P2300's `scope_token`: a handle to a scope. `try_associate()` asks the scope for an association,
+/// and `wrap( s )` turns a sender into the one to run in the scope.
+template < typename T >
+concept scope_token = std::copyable< T > && requires( T const t ) {
+        { t.try_associate() } -> scope_association;
+        { t.wrap( std::declval< _just_value<> >() ) } -> sender;
+};
+
+/// The count of associations and the state of a scope. The last association to go unlinks and calls
+/// every node that waits in `_start_join()`.
+struct _scope_core
+{
+        /// Base of an operation that waits for the last association.
+        using join_node_t = _fn_node;
+
+        static constexpr std::size_t max_associations = std::numeric_limits< uint16_t >::max();
+
+        _scope_core() noexcept = default;
+
+        _scope_core( _scope_core const& )            = delete;
+        _scope_core& operator=( _scope_core const& ) = delete;
+
+        ~_scope_core()
+        {
+                ECOR_ASSERT( _state == _state_t::unused || _state == _state_t::joined );
+        }
+
+        [[nodiscard]] bool _associate() noexcept
+        {
+                if ( _state >= _state_t::closed || _count == max_associations )
+                        return false;
+                ++_count;
+                _state = _state_t::open;
+                return true;
+        }
+
+        /// May destroy the scope.
+        ECOR_NOINLINE void _disassociate() noexcept
+        {
+                ECOR_ASSERT( _count > 0 );
+                if ( --_count > 0 || _joins.empty() )
+                        return;
+                _state     = _state_t::joined;
+                auto joins = std::move( _joins );
+                while ( !joins.empty() ) {
+                        auto& j = joins.front();
+                        joins.detach_front();
+                        j._call();
+                }
+        }
+
+        /// True when nothing is running, and then `j` is not linked.
+        [[nodiscard]] bool _start_join( join_node_t& j ) noexcept
+        {
+                if ( _count == 0 ) {
+                        _state = _state_t::joined;
+                        return true;
+                }
+                _joins.link_back( j );
+                return false;
+        }
+
+        void _close() noexcept
+        {
+                if ( _state == _state_t::unused )
+                        _state = _state_t::joined;
+                else if ( _state == _state_t::open )
+                        _state = _state_t::closed;
+        }
+
+private:
+        /// The states that refuse associations come last.
+        enum class _state_t : uint8_t
+        {
+                unused,  // never gave out an association
+                open,    // did, and still does
+                closed,  // refuses new ones, and needs a join
+                joined,  // refuses new ones, and may be destroyed
+        };
+
+        zll::ll_list< join_node_t > _joins;
+        uint16_t                    _count = 0;
+        _state_t                    _state = _state_t::unused;
+};
+
+/// The `scope_association` of the scopes here.
+struct _scope_association
+{
+        _scope_association() noexcept = default;
+
+        /// Asks `scope`, if any, for an association.
+        explicit _scope_association( _scope_core* scope ) noexcept
+          : _scope( scope && scope->_associate() ? scope : nullptr )
+        {
+        }
+
+        _scope_association( _scope_association&& other ) noexcept
+          : _scope( std::exchange( other._scope, nullptr ) )
+        {
+        }
+
+        _scope_association& operator=( _scope_association&& other ) noexcept
+        {
+                _scope_association tmp{ std::move( other ) };
+                std::swap( _scope, tmp._scope );
+                return *this;
+        }
+
+        ~_scope_association()
+        {
+                if ( _scope )
+                        _scope->_disassociate();
+        }
+
+        [[nodiscard]] explicit operator bool() const noexcept
+        {
+                return _scope != nullptr;
+        }
+
+        [[nodiscard]] _scope_association try_associate() const noexcept
+        {
+                return _scope_association{ _scope };
+        }
+
+private:
+        _scope_core* _scope = nullptr;
+};
+
+/// The operation of a scope's `join()`. With nothing running it completes inside `start()`;
+/// otherwise the last association to go starts an operation of `schedule()` on the scheduler the
+/// receiver's environment names, which completes the receiver.
+template < receiver R >
+struct _scope_join_op : _scope_core::join_node_t
+{
+        using operation_state_concept = operation_state_t;
+
+        struct _sch_r
+        {
+                using receiver_concept = receiver_t;
+
+                _scope_join_op* _op;
+
+                void set_value()
+                {
+                        _op->_r.set_value();
+                }
+
+                template < typename E >
+                void set_error( E&& e )
+                {
+                        _op->_r.set_error( (E&&) e );
+                }
+
+                void set_stopped()
+                {
+                        _op->_r.set_stopped();
+                }
+
+                [[nodiscard]] env_type< R > get_env() const noexcept
+                {
+                        return ecor::get_env( _op->_r );
+                }
+        };
+
+        using _sch_op_t =
+            connect_type< _schedule_type< _destination_t< _to_start, env_type< R > > >, _sch_r >;
+
+        _scope_join_op( _scope_core& scope, R r )
+          : _scope_core::join_node_t( &_schedule )
+          , _scope( scope )
+          , _r( std::move( r ) )
+        {
+        }
+
+        _scope_join_op( _scope_join_op const& )            = delete;
+        _scope_join_op& operator=( _scope_join_op const& ) = delete;
+
+        void start()
+        {
+                if ( _scope._start_join( *this ) )
+                        _r.set_value();
+        }
+
+private:
+        static void _schedule( _scope_core::join_node_t& node )
+        {
+                auto& self = static_cast< _scope_join_op& >( node );
+                self._op.emplace( [&] {
+                        auto sch = get_start_scheduler( ecor::get_env( self._r ) );
+                        return ecor::connect( ecor::schedule( sch ), _sch_r{ &self } );
+                } );
+                self._op->value.start();
+        }
+
+        _scope_core&                              _scope;
+        R                                         _r;
+        _manual_slot< _call_result< _sch_op_t > > _op;
+};
+
+/// The sender of a scope's `join()`.
+struct _scope_join_sender
+{
+        using sender_concept = sender_t;
+
+        template < typename Env >
+        auto get_completion_signatures( Env&& /*env*/ ) const noexcept
+        {
+                using env_t = std::remove_cvref_t< Env >;
+                static_assert(
+                    std::invocable< get_start_scheduler_t, env_t const& >,
+                    "join() completes on the scheduler it was started on, so the receiver's "
+                    "environment must answer get_start_scheduler" );
+
+                using sched_t         = _destination_t< _to_start, env_t >;
+                using schedule_sigs_t = _sender_completions_t< _schedule_type< sched_t >, env_t >;
+                return _sigs_merge_t< completion_signatures< set_value_t() >, schedule_sigs_t >{};
+        }
+
+        template < receiver R >
+        _scope_join_op< R > connect( R receiver ) const
+        {
+                static_assert(
+                    receiver_for< R, _scope_join_sender >,
+                    "Receiver does not satisfy the requirements for join()'s completion signatures" );
+                return { *_scope, std::move( receiver ) };
+        }
+
+        _scope_core* _scope;
+};
+
+/// P2300's `simple_counting_scope`: counts work that is still running, so that what the work uses
+/// can be destroyed after it.
+///
+/// `join()` is a sender that completes once no association is left: inside `start()` if there is
+/// none, else on the scheduler it was started on. From then on the scope is closed. A stop request
+/// does not end the wait; it only turns the last step, on the scheduler, into `set_stopped()`.
+///
+/// Precondition: a scope that gave out an association is destroyed only after a `join()` has found
+/// none left.
+///
+/// Unlike in P2300, it is not thread-safe, and nothing here is usable from an interrupt.
+///
+/// Usage: `co_await scope.join();`
+struct simple_counting_scope
+{
+        struct token
+        {
+                template < sender S >
+                [[nodiscard]] S&& wrap( S&& s ) const noexcept
+                {
+                        return (S&&) s;
+                }
+
+                [[nodiscard]] _scope_association try_associate() const noexcept
+                {
+                        return _scope_association{ _scope };
+                }
+
+        private:
+                friend simple_counting_scope;
+
+                explicit token( _scope_core& scope ) noexcept
+                  : _scope( &scope )
+                {
+                }
+
+                _scope_core* _scope;
+        };
+
+        static constexpr std::size_t max_associations = _scope_core::max_associations;
+
+        [[nodiscard]] token get_token() noexcept
+        {
+                return token{ _core };
+        }
+
+        void close() noexcept
+        {
+                _core._close();
+        }
+
+        [[nodiscard]] _scope_join_sender join() noexcept
+        {
+                return { &_core };
+        }
+
+private:
+        _scope_core _core;
+};
+
+struct _on_stop_request
+{
+        inplace_stop_source* _source;
+
+        void operator()() const noexcept
+        {
+                _source->request_stop();
+        }
+};
+
+/// The operation of `_stop_when` for a receiver that can be stopped. `_child` sees the token of
+/// `_stop`, which the receiver's token and `_token` both stop.
+template < sender S, receiver R >
+struct _stop_when_op
+{
+        using operation_state_concept = operation_state_t;
+
+        struct _child_r
+        {
+                using receiver_concept = receiver_t;
+
+                _stop_when_op* _op;
+
+                template < typename... Args >
+                void set_value( Args&&... args )
+                {
+                        _op->_callbacks.reset();
+                        _op->_r.set_value( (Args&&) args... );
+                }
+
+                template < typename E >
+                void set_error( E&& e )
+                {
+                        _op->_callbacks.reset();
+                        _op->_r.set_error( (E&&) e );
+                }
+
+                void set_stopped()
+                {
+                        _op->_callbacks.reset();
+                        _op->_r.set_stopped();
+                }
+
+                [[nodiscard]] _when_env< std::remove_cvref_t< env_type< R > > >
+                get_env() const noexcept
+                {
+                        return { _op->_stop.get_token(), ecor::get_env( _op->_r ) };
+                }
+        };
+
+        _stop_when_op( S&& s, inplace_stop_token token, R r )
+          : _r( std::move( r ) )
+          , _token( token )
+          , _child( std::move( s ).connect( _child_r{ this } ) )
+        {
+        }
+
+        _stop_when_op( _stop_when_op const& )            = delete;
+        _stop_when_op& operator=( _stop_when_op const& ) = delete;
+
+        void start()
+        {
+                _callbacks.emplace( *this );
+                _child.start();
+        }
+
+private:
+        struct _callbacks_t
+        {
+                explicit _callbacks_t( _stop_when_op& op )
+                  : _of_receiver(
+                        get_stop_token( ecor::get_env( op._r ) ),
+                        _on_stop_request{ &op._stop } )
+                  , _of_token( op._token, _on_stop_request{ &op._stop } )
+                {
+                }
+
+                typename _stop_token_of_t< env_type< R > >::template callback_type<
+                    _on_stop_request >
+                                                          _of_receiver;
+                inplace_stop_callback< _on_stop_request > _of_token;
+        };
+
+        R                             _r;
+        inplace_stop_token            _token;
+        inplace_stop_source           _stop;
+        std::optional< _callbacks_t > _callbacks;
+        connect_type< S, _child_r >   _child;
+};
+
+/// Runs `S` so that a stop requested through `_token` reaches it, as well as one of the receiver.
+/// Its completions are those of `S` for a receiver that can be stopped.
+template < sender S >
+struct _stop_when
+{
+        using sender_concept = sender_t;
+
+        template < typename Env >
+        using _env_t = _when_env< std::remove_cvref_t< Env > >;
+
+        template < typename Env >
+        _sender_completions_t< S, _env_t< Env > >
+        get_completion_signatures( Env&& /*env*/ ) noexcept
+        {
+                return {};
+        }
+
+        template < typename R >
+        struct _recv : R
+        {
+                using receiver_concept = receiver_t;
+
+                _recv( R r, inplace_stop_token token )
+                  : R( std::move( r ) )
+                  , _token( token )
+                {
+                }
+
+                [[nodiscard]] _env_t< env_type< R > > get_env() const noexcept
+                {
+                        return { _token, ecor::get_env( static_cast< R const& >( *this ) ) };
+                }
+
+                inplace_stop_token _token;
+        };
+
+        template < receiver R >
+        auto connect( R receiver ) &&
+        {
+                static_assert(
+                    receiver_for< R, _stop_when >,
+                    "Receiver does not satisfy the requirements for the completion signatures of a sender in a counting_scope" );
+                if constexpr ( unstoppable_token< _stop_token_of_t< env_type< R > > > )
+                        return std::move( _s ).connect(
+                            _recv< R >{ std::move( receiver ), _token } );
+                else
+                        return _stop_when_op< S, R >{
+                            std::move( _s ), _token, std::move( receiver ) };
+        }
+
+        /// Completes where `S` does.
+        [[nodiscard]] env_type< S > get_env() const noexcept
+        {
+                return ecor::get_env( _s );
+        }
+
+        S                  _s;
+        inplace_stop_token _token;
+};
+
+/// P2300's `counting_scope`: a `simple_counting_scope` that can also ask the work in it to stop.
+///
+/// `request_stop()` stops every sender wrapped by the scope's token, those started later included.
+/// It neither closes the scope nor ends the wait of `join()`.
+///
+/// Usage: `scope.request_stop(); co_await scope.join();`
+struct counting_scope
+{
+        struct token
+        {
+                template < sender S >
+                [[nodiscard]] _stop_when< std::remove_cvref_t< S > > wrap( S&& s ) const
+                    noexcept( std::is_nothrow_constructible_v< std::remove_cvref_t< S >, S > )
+                {
+                        return { (S&&) s, _scope->_stop.get_token() };
+                }
+
+                [[nodiscard]] _scope_association try_associate() const noexcept
+                {
+                        return _scope_association{ &_scope->_core };
+                }
+
+        private:
+                friend counting_scope;
+
+                explicit token( counting_scope& scope ) noexcept
+                  : _scope( &scope )
+                {
+                }
+
+                counting_scope* _scope;
+        };
+
+        static constexpr std::size_t max_associations = _scope_core::max_associations;
+
+        [[nodiscard]] token get_token() noexcept
+        {
+                return token{ *this };
+        }
+
+        void close() noexcept
+        {
+                _core._close();
+        }
+
+        [[nodiscard]] _scope_join_sender join() noexcept
+        {
+                return { &_core };
+        }
+
+        void request_stop() noexcept
+        {
+                _stop.request_stop();
+        }
+
+private:
+        _scope_core         _core;
+        inplace_stop_source _stop;
+};
+
+/// -------------------------------------------------------------------------------
 /// async_arena — asynchronous reference-counted lifetime management
 
 template < typename Ctx, typename T >
@@ -8473,14 +9027,14 @@ struct _async_arena_core_base : _reschedulable
         void _enqueue_destroy( _async_arena_cb_base& cb ) noexcept
         {
                 _destroy_queue.link_back( cb );
-                if ( !_active && zll::detached( static_cast< schedulable& >( *this ) ) )
+                if ( !_active && !_scheduled() )
                         _reschedule();
         }
 
         void _on_destroy_complete() noexcept
         {
                 ECOR_ASSERT( _active );
-                ECOR_ASSERT( zll::detached( static_cast< schedulable& >( *this ) ) );
+                ECOR_ASSERT( !_scheduled() );
                 _reschedule();
         }
 
@@ -9487,6 +10041,17 @@ struct _queue_node_vtable
 /// the `close()` waiter.
 struct _queue_link : zll::ll_base< _queue_link >
 {
+        /// Does nothing when it is in no list.
+        void _unlink() noexcept
+        {
+                zll::detach( *this );
+        }
+
+        [[nodiscard]] bool _linked() noexcept
+        {
+                return !zll::detached( *this );
+        }
+
 protected:
         ~_queue_link() = default;
 };
@@ -10029,7 +10594,7 @@ struct _queue_push_op_base
         /// Invoked from the stop callback.
         void _cancel() noexcept
         {
-                zll::detach( static_cast< _queue_link& >( *this ) );
+                this->_unlink();
                 _r.set_stopped();
         }
 
@@ -10060,7 +10625,7 @@ struct _queue_push_op_base
 private:
         void _unregister() noexcept
         {
-                zll::detach( static_cast< _queue_link& >( *this ) );
+                this->_unlink();
                 this->_disarm();
         }
 
@@ -10181,12 +10746,12 @@ struct _queue_call_op_base : _queue_call_node,
         /// A call still queued leaves the queue, which may let a pending `close()` complete.
         ~_queue_call_op_base()
         {
-                if ( !zll::detached( static_cast< _queue_link& >( *this ) ) ) {
+                if ( this->_linked() ) {
                         --_core._count;
                         if constexpr ( _closeable ) {
                                 // `_service()` must find the queue without this call; otherwise
                                 // the link's own destructor unlinks it.
-                                zll::detach( static_cast< _queue_link& >( *this ) );
+                                this->_unlink();
                                 _core._service();
                         }
                 }
@@ -10216,9 +10781,9 @@ struct _queue_call_op_base : _queue_call_node,
 
         void _cancel() noexcept
         {
-                if ( zll::detached( static_cast< _queue_link& >( *this ) ) )
+                if ( !this->_linked() )
                         return;
-                zll::detach( static_cast< _queue_link& >( *this ) );
+                this->_unlink();
                 --_core._count;
                 // The receiver may destroy this object inside `_complete_stopped()`.
                 Core& core = _core;
@@ -10438,7 +11003,7 @@ struct _queue_pop_op_base
 
         void _cancel() noexcept
         {
-                zll::detach( static_cast< _queue_link& >( *this ) );
+                this->_unlink();
                 _rows[0]( *this, nullptr );
         }
 
@@ -10477,7 +11042,7 @@ private:
 
         void _unregister() noexcept
         {
-                zll::detach( static_cast< _queue_link& >( *this ) );
+                this->_unlink();
                 this->_disarm();
         }
 
@@ -11464,8 +12029,8 @@ struct event_pump
         /// taken is still handled; events left in the queue stay there.
         void finish() noexcept
         {
-                this->_resume_fn = &_resume_finished;
-                zll::detach( static_cast< _queue_link& >( *this ) );
+                this->_resume_with( &_resume_finished );
+                this->_unlink();
         }
 
         /// True when no handler is running and no event is taken. Once true after `finish()`, it
@@ -11576,7 +12141,7 @@ private:
         }
 
         /// Takes the place of `_resume()` after `finish()`: never parks on the queue.
-        static void _resume_finished( schedulable& s )
+        static void _resume_finished( schedulable::node_t& s )
         {
                 auto& self = static_cast< event_pump& >( s );
                 self._release_handled();
@@ -11650,7 +12215,7 @@ private:
         {
                 if ( !idle() )
                         return;
-                zll::detach( static_cast< _queue_link& >( *this ) );
+                this->_unlink();
                 _reschedule();
         }
 
