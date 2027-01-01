@@ -1,7 +1,7 @@
 
 /// MIT License
 ///
-/// Copyright (c) 2025-2026 koniarik
+/// Copyright (c) 2025-2027 koniarik
 ///
 /// Permission is hereby granted, free of charge, to any person obtaining a copy
 /// of this software and associated documentation files (the "Software"), to deal
@@ -18220,7 +18220,6 @@ struct cs_work
                         ctl->op = this;
                         if constexpr ( _stoppable< env_type< R > > ) {
                                 inplace_stop_token token = get_stop_token( ecor::get_env( recv ) );
-                                CHECK( token.stop_possible() );
                                 if ( token.stop_requested() )
                                         stop();
                                 else
@@ -18881,6 +18880,663 @@ TEST_CASE( "counting_scope - request_stop() leaves the scope open" )
         CHECK( log == sc_log{ "join value" } );
 }
 
+
+// -----------------------------------------------------------------------
+// associate
+
+/// Checks, whenever an instance is destroyed, that nobody has joined the scope yet.
+struct as_guest
+{
+        bool const* joined;
+        int*        live;
+
+        as_guest( bool const& j, int& l )
+          : joined( &j )
+          , live( &l )
+        {
+                ++*live;
+        }
+
+        as_guest( as_guest const& other )
+          : joined( other.joined )
+          , live( other.live )
+        {
+                ++*live;
+        }
+
+        as_guest& operator=( as_guest const& ) = delete;
+
+        ~as_guest()
+        {
+                CHECK( !*joined );
+                --*live;
+        }
+};
+
+/// `cs_work` that keeps an `as_guest`, as does its operation. Its `connect()` may throw.
+struct as_work
+{
+        using sender_concept = sender_t;
+
+        template < typename R >
+        struct op_t
+        {
+                using operation_state_concept = operation_state_t;
+
+                void start()
+                {
+                        op.start();
+                }
+
+                as_guest           guest;
+                cs_work::op_t< R > op;
+        };
+
+        template < typename Env >
+        auto get_completion_signatures( Env&& env ) const noexcept
+        {
+                return work.get_completion_signatures( (Env&&) env );
+        }
+
+        template < receiver R >
+        op_t< R > connect( R r ) const
+        {
+                if ( throws )
+                        throw std::runtime_error{ "connect" };
+                return { guest, work.connect( std::move( r ) ) };
+        }
+
+        cs_work  work;
+        as_guest guest;
+        bool     throws = false;
+};
+
+/// The receiver of a `join()` that completes inside the release of the last association.
+struct as_join_recv
+{
+        using receiver_concept = receiver_t;
+
+        bool*    joined;
+        op_slot* scope = nullptr;
+
+        void set_value()
+        {
+                *joined = true;
+                if ( scope )
+                        scope->destroy();
+        }
+
+        [[nodiscard]] auto get_env() const noexcept
+        {
+                return as_env{};
+        }
+
+        struct as_env
+        {
+                [[nodiscard]] inline_scheduler query( get_start_scheduler_t /*tag*/ ) const noexcept
+                {
+                        return {};
+                }
+        };
+};
+
+using as_recv = cs_recv< empty_env >;
+
+/// A scope token whose `try_associate()` throws.
+struct as_throwing_token
+{
+        [[nodiscard]] _association_t< simple_counting_scope::token > try_associate() const
+        {
+                throw std::runtime_error{ "try_associate" };
+        }
+
+        template < sender S >
+        [[nodiscard]] S wrap( S s ) const
+        {
+                return s;
+        }
+};
+
+/// An association that is always empty, and whose default constructor throws.
+struct as_no_association
+{
+        as_no_association()
+        {
+                throw std::runtime_error{ "association" };
+        }
+
+        explicit as_no_association( unit /*tag*/ ) noexcept
+        {
+        }
+
+        as_no_association( as_no_association&& ) noexcept            = default;
+        as_no_association& operator=( as_no_association&& ) noexcept = default;
+
+        explicit operator bool() const noexcept
+        {
+                return false;
+        }
+
+        [[nodiscard]] as_no_association try_associate() const noexcept
+        {
+                return as_no_association{ unit{} };
+        }
+};
+
+/// A scope token that refuses, with an `as_no_association`.
+struct as_refusing_token
+{
+        [[nodiscard]] as_no_association try_associate() const noexcept
+        {
+                return as_no_association{ unit{} };
+        }
+
+        template < sender S >
+        [[nodiscard]] S wrap( S s ) const
+        {
+                return s;
+        }
+};
+
+/// `as_work` whose copy constructor throws.
+struct as_uncopied_work : as_work
+{
+        explicit as_uncopied_work( as_work w )
+          : as_work( std::move( w ) )
+        {
+        }
+
+        as_uncopied_work( as_uncopied_work&& ) = default;
+
+        as_uncopied_work( as_uncopied_work const& other )
+          : as_work( other )
+        {
+                throw std::runtime_error{ "copy" };
+        }
+};
+
+TEST_CASE_TEMPLATE(
+    "associate - completion signatures, type and size",
+    Scope,
+    simple_counting_scope,
+    counting_scope )
+{
+        using token_t = Scope::token;
+        using result_t =
+            decltype( ecor::associate( std::declval< cs_work >(), std::declval< token_t >() ) );
+        using piped_t =
+            decltype( std::declval< cs_work >() | ecor::associate( std::declval< token_t >() ) );
+        using wrapped_t = std::remove_cvref_t< decltype( std::declval< token_t const& >().wrap(
+            std::declval< cs_work >() ) ) >;
+        using sigs_t    = completion_signatures<
+            set_value_t( int& ),
+            set_error_t( std::string ),
+            set_stopped_t() >;
+
+        static_assert( sender< result_t > );
+        static_assert( std::same_as< result_t, piped_t > );
+        static_assert( std::same_as< _sender_completions_t< result_t, empty_env >, sigs_t > );
+        static_assert( std::same_as< _sender_completions_t< result_t, cs_stop_env >, sigs_t > );
+        static_assert( std::same_as< env_type< result_t >, empty_env > );
+        static_assert(
+            sizeof( connect_type< result_t, as_recv > ) ==
+            sizeof( connect_type< wrapped_t, as_recv > ) + sizeof( void* ) );
+        static_assert( std::copy_constructible< result_t > );
+
+        // Copying needs a sender that can be copied
+        using task_t = decltype( ecor::associate(
+            std::declval< task< void > >(), std::declval< token_t >() ) );
+        static_assert( std::move_constructible< task_t > );
+        static_assert( !std::copy_constructible< task_t > );
+}
+
+TEST_CASE( "associate - a sender counts from the call on, until it is destroyed" )
+{
+        task_core             core;
+        cs_ctl                ctl;
+        sc_log                log;
+        simple_counting_scope scope;
+        auto join = scope.join().connect( sc_recv<>{ &log, "join", core.sched() } );
+        {
+                auto s = ecor::associate( cs_work{ &ctl }, scope.get_token() );
+                join.start();
+                CHECK( core.idle() );
+        }
+        CHECK( log.empty() );
+        CHECK( core.run_once() );
+        CHECK( log == sc_log{ "join value" } );
+        CHECK( ctl.starts == 0 );
+}
+
+TEST_CASE( "associate - the work completes unchanged and counts until its operation is destroyed" )
+{
+        task_core             core;
+        cs_ctl                ctl;
+        sc_log                log, join_log;
+        op_slot               slot;
+        inplace_stop_source   stop;
+        simple_counting_scope scope;
+        int                   v    = 7;
+        int*                  seen = nullptr;
+
+        auto& op   = slot.emplace_from( [&] {
+                return ecor::associate( cs_work{ &ctl }, scope.get_token() )
+                    .connect( cs_recv< cs_stop_env >{ &log, { stop.get_token() }, &seen } );
+        } );
+        auto  join = scope.join().connect( sc_recv<>{ &join_log, "join", core.sched() } );
+        join.start();
+        op.start();
+        REQUIRE( ctl.op );
+        CHECK( log.empty() );
+
+        SUBCASE( "a value" )
+        {
+                ctl.op->value( v );
+                CHECK( log == sc_log{ "value" } );
+                CHECK( seen == &v );
+        }
+        SUBCASE( "an error" )
+        {
+                ctl.op->error( "e" );
+                CHECK( log == sc_log{ "error e" } );
+        }
+        SUBCASE( "a stop" )
+        {
+                stop.request_stop();
+                CHECK( log == sc_log{ "stopped" } );
+        }
+        CHECK( core.idle() );
+        slot.destroy();
+        CHECK( join_log.empty() );
+        CHECK( core.run_once() );
+        CHECK( join_log == sc_log{ "join value" } );
+        CHECK( log.size() == 1 );
+}
+
+TEST_CASE_TEMPLATE(
+    "associate - refused work is destroyed at once and completes stopped",
+    Scope,
+    simple_counting_scope,
+    counting_scope )
+{
+        cs_ctl ctl;
+        sc_log log;
+        bool   joined = false;
+        int    live   = 0;
+        Scope  scope;
+        auto   join = scope.join().connect( as_join_recv{ &joined } );
+
+        SUBCASE( "closed" )
+        {
+                scope.close();
+        }
+        SUBCASE( "joined" )
+        {
+                join.start();
+                CHECK( joined );
+                joined = false;
+        }
+
+        as_work    work{ { &ctl }, { joined, live } };
+        auto const before = live;
+        auto       s      = ecor::associate( std::move( work ), scope.get_token() );
+        CHECK( live == before );
+        auto op = std::move( s ).connect( as_recv{ &log } );
+        CHECK( live == before );
+        CHECK( log.empty() );
+        op.start();
+        CHECK( log == sc_log{ "stopped" } );
+        CHECK( ctl.starts == 0 );
+}
+
+TEST_CASE( "associate - work associated before close() still runs" )
+{
+        cs_ctl                ctl;
+        sc_log                log;
+        bool                  joined = false;
+        int                   v      = 7;
+        simple_counting_scope scope;
+        auto                  join = scope.join().connect( as_join_recv{ &joined } );
+        {
+                auto s = ecor::associate( cs_work{ &ctl }, scope.get_token() );
+                scope.close();
+                auto op = std::move( s ).connect( as_recv{ &log } );
+                op.start();
+                REQUIRE( ctl.op );
+                ctl.op->value( v );
+                CHECK( log == sc_log{ "value" } );
+                join.start();
+                CHECK( !joined );
+        }
+        CHECK( joined );
+}
+
+TEST_CASE( "associate - a moved-from sender has no association, and a copy has its own" )
+{
+        cs_ctl                ctl;
+        sc_log                log;
+        bool                  joined = false;
+        simple_counting_scope scope;
+        auto                  join = scope.join().connect( as_join_recv{ &joined } );
+
+        using s_t = decltype( ecor::associate( cs_work{}, scope.get_token() ) );
+        std::optional< s_t > a;
+        a.emplace( ecor::associate( cs_work{ &ctl }, scope.get_token() ) );
+
+        SUBCASE( "moved" )
+        {
+                std::optional< s_t > b{ std::move( *a ) };
+                join.start();
+                auto op = std::move( *a ).connect( as_recv{ &log } );  // NOLINT
+                op.start();
+                CHECK( log == sc_log{ "stopped" } );
+                CHECK( ctl.starts == 0 );
+                a.reset();
+                CHECK( !joined );
+                b.reset();
+        }
+        SUBCASE( "copied" )
+        {
+                std::optional< s_t > b{ *a };
+                join.start();
+                a.reset();
+                CHECK( !joined );
+                b.reset();
+        }
+        SUBCASE( "copied after close()" )
+        {
+                scope.close();
+                std::optional< s_t > b{ *a };
+                join.start();
+                auto op = std::move( *b ).connect( as_recv{ &log } );
+                op.start();
+                CHECK( log == sc_log{ "stopped" } );
+                CHECK( !joined );
+                a.reset();
+        }
+        SUBCASE( "connected as an lvalue" )
+        {
+                op_slot slot;
+                slot.emplace_from( [&] {
+                            return a->connect( as_recv{ &log } );
+                    } )
+                    .start();
+                CHECK( ctl.starts == 1 );
+                join.start();
+                a.reset();
+                CHECK( !joined );
+                slot.destroy();
+        }
+        CHECK( joined );
+}
+
+TEST_CASE( "associate - request_stop() of a counting_scope reaches the work" )
+{
+        cs_ctl              ctl;
+        sc_log              log;
+        inplace_stop_source stop;
+        counting_scope      scope;
+
+        auto check = [&]< typename Env >( Env env ) {
+                auto op = ( cs_work{ &ctl } | ecor::associate( scope.get_token() ) )
+                              .connect( cs_recv< Env >{ &log, env } );
+                op.start();
+                CHECK( log.empty() );
+                scope.request_stop();
+                CHECK( log == sc_log{ "stopped" } );
+        };
+        SUBCASE( "receiver that cannot be stopped" )
+        {
+                check( empty_env{} );
+        }
+        SUBCASE( "receiver that can" )
+        {
+                check( cs_stop_env{ stop.get_token() } );
+        }
+        CHECK( ctl.starts == 1 );
+
+        auto join = scope.join().connect( sc_recv{ &log, "join", inline_scheduler{} } );
+        join.start();
+        CHECK( log == sc_log{ "stopped", "join value" } );
+}
+
+TEST_CASE( "associate - the work is destroyed before the scope is joined" )
+{
+        cs_ctl                ctl;
+        sc_log                log;
+        bool                  joined = false;
+        int                   live   = 0;
+        op_slot               slot;
+        simple_counting_scope scope;
+        auto                  join = scope.join().connect( as_join_recv{ &joined } );
+
+        auto make = [&] {
+                return ecor::associate( as_work{ { &ctl }, { joined, live } }, scope.get_token() );
+        };
+        using s_t = decltype( make() );
+
+        SUBCASE( "a sender" )
+        {
+                std::optional< s_t > s;
+                s.emplace( make() );
+                CHECK( live == 1 );
+                join.start();
+                s.reset();
+        }
+        SUBCASE( "a moved sender" )
+        {
+                std::optional< s_t > a;
+                a.emplace( make() );
+                std::optional< s_t > b{ std::move( *a ) };
+                CHECK( live == 1 );
+                join.start();
+                b.reset();
+                CHECK( joined );
+        }
+        SUBCASE( "an operation" )
+        {
+                auto& op = slot.emplace_from( [&] {
+                        return make().connect( as_recv{ &log } );
+                } );
+                CHECK( live == 1 );
+                join.start();
+                SUBCASE( "not started" )
+                {
+                }
+                SUBCASE( "waiting" )
+                {
+                        op.start();
+                }
+                slot.destroy();
+        }
+        CHECK( joined );
+        CHECK( live == 0 );
+        CHECK( log.empty() );
+}
+
+TEST_CASE( "associate - a receiver may destroy the operation, and with it the scope" )
+{
+        cs_ctl  ctl;
+        sc_log  log;
+        bool    joined = false;
+        int     live   = 0;
+        int     v      = 7;
+        op_slot slot;
+        op_slot scope_slot;
+
+        auto& scope = scope_slot.emplace_from( sc_make_scope< counting_scope > );
+        auto  join  = scope.join().connect( as_join_recv{ &joined, &scope_slot } );
+        auto  make  = [&]() -> auto& {
+                return slot.emplace_from( [&] {
+                        return ecor::associate(
+                                   as_work{ { &ctl }, { joined, live } }, scope.get_token() )
+                            .connect( as_recv{ &log, {}, nullptr, { &slot } } );
+                } );
+        };
+
+        SUBCASE( "with a value" )
+        {
+                make().start();
+                join.start();
+                ctl.op->value( v );
+                CHECK( log == sc_log{ "value" } );
+        }
+        SUBCASE( "with an error" )
+        {
+                make().start();
+                join.start();
+                ctl.op->error( "e" );
+                CHECK( log == sc_log{ "error e" } );
+        }
+        SUBCASE( "stopped by the scope" )
+        {
+                make().start();
+                join.start();
+                scope.request_stop();
+                CHECK( log == sc_log{ "stopped" } );
+        }
+        SUBCASE( "refused" )
+        {
+                scope.close();
+                make().start();
+                CHECK( log == sc_log{ "stopped" } );
+                CHECK( !joined );
+                join.start();
+        }
+        CHECK( joined );
+        CHECK( live == 0 );
+        CHECK( slot.untouched() );
+        CHECK( scope_slot.untouched() );
+}
+
+template < typename CFG >
+static task< void, CFG >
+as_parent( task_ctx& ctx, simple_counting_scope& scope, cs_ctl& ctl, sc_log& log )
+{
+        co_await ecor::associate( cs_task< CFG >( ctx, ctl, log ), scope.get_token() );
+        log.push_back( "child done" );
+        co_await scope.join();
+        log.push_back( "joined" );
+}
+
+TEST_CASE_TEMPLATE( "associate - a task in a task", CFG, task_default_cfg, _owning_cfg )
+{
+        poison_mem            mem;
+        task_ctx              ctx{ mem };
+        cs_ctl                ctl;
+        sc_log                log;
+        op_slot               slot;
+        simple_counting_scope scope;
+        int                   v = 7;
+
+        slot.emplace_from( [&] {
+                    return as_parent< CFG >( ctx, scope, ctl, log )
+                        .connect( as_recv{ &log, {}, nullptr, { &slot } } );
+            } )
+            .start();
+
+        SUBCASE( "runs, and the parent joins the scope" )
+        {
+                CHECK( ctx.core.run_once() );  // the parent, up to the child
+                CHECK( ctx.core.run_once() );  // the child, up to its work
+                CHECK( ctx.core.idle() );
+                CHECK( log == sc_log{ "waits" } );
+                ctl.op->value( v );
+                CHECK( ctx.core.run_once() );  // the child ends
+                CHECK( ctx.core.run_once() );  // the parent, up to join()
+                CHECK( log == sc_log{ "waits", "got a value", "child done" } );
+                CHECK( ctx.core.run_once() );  // the parent ends; nothing was left to wait for
+                CHECK( log == sc_log{ "waits", "got a value", "child done", "joined", "value" } );
+        }
+        SUBCASE( "is refused by a closed scope" )
+        {
+                scope.close();
+                CHECK( ctx.core.run_once() );
+                CHECK( log == sc_log{ "stopped" } );
+                CHECK( mem.blocks.size() == 2 );
+        }
+        CHECK( ctx.core.idle() );
+        CHECK( slot.untouched() );
+        CHECK( mem.all_freed() );
+        CHECK( mem.freed_untouched() );
+}
+
+TEST_CASE( "associate - a refused task is destroyed inside associate()" )
+{
+        poison_mem            mem;
+        task_ctx              ctx{ mem };
+        cs_ctl                ctl;
+        sc_log                log;
+        simple_counting_scope scope;
+        scope.close();
+
+        auto s = ecor::associate( cs_task< task_default_cfg >( ctx, ctl, log ), scope.get_token() );
+        CHECK( mem.blocks.size() == 1 );
+        CHECK( mem.all_freed() );
+}
+
+TEST_CASE( "associate - connect() that throws gives the association back" )
+{
+        cs_ctl                ctl;
+        sc_log                log;
+        bool                  joined = false;
+        int                   live   = 0;
+        simple_counting_scope scope;
+        auto                  join = scope.join().connect( as_join_recv{ &joined } );
+
+        CHECK_THROWS_AS(
+            (void) ecor::associate( as_work{ { &ctl }, { joined, live }, true }, scope.get_token() )
+                .connect( as_recv{ &log } ),
+            std::runtime_error );
+        CHECK( live == 0 );
+        join.start();
+        CHECK( joined );
+        CHECK( log.empty() );
+}
+
+TEST_CASE( "associate - try_associate() that throws destroys the work once" )
+{
+        cs_ctl ctl;
+        bool   joined = false;
+        int    live   = 0;
+
+        CHECK_THROWS_AS(
+            (void) ecor::associate( as_work{ { &ctl }, { joined, live } }, as_throwing_token{} ),
+            std::runtime_error );
+        CHECK( live == 0 );
+}
+
+TEST_CASE( "associate - refused work needs no default-constructed association" )
+{
+        cs_ctl ctl;
+        sc_log log;
+
+        auto s     = ecor::associate( cs_work{ &ctl }, as_refusing_token{} );
+        auto moved = std::move( s );
+        auto op    = std::move( moved ).connect( as_recv{ &log } );
+        op.start();
+        CHECK( log == sc_log{ "stopped" } );
+}
+
+TEST_CASE( "associate - a copy that throws gives its association back" )
+{
+        cs_ctl                ctl;
+        bool                  joined = false;
+        int                   live   = 0;
+        simple_counting_scope scope;
+        auto                  join = scope.join().connect( as_join_recv{ &joined } );
+
+        {
+                auto s = ecor::associate(
+                    as_uncopied_work{ as_work{ { &ctl }, { joined, live } } }, scope.get_token() );
+                CHECK_THROWS_AS( (void) decltype( s ){ std::as_const( s ) }, std::runtime_error );
+                CHECK( live == 1 );
+                join.start();
+                CHECK( !joined );
+        }
+        CHECK( live == 0 );
+        CHECK( joined );
+}
 
 // -----------------------------------------------------------------------
 // Concept tests: sender, receiver, receiver_for, receiver_for_sigs

@@ -8476,6 +8476,14 @@ concept scope_token = std::copyable< T > && requires( T const t ) {
         { t.wrap( std::declval< _just_value<> >() ) } -> sender;
 };
 
+/// The sender `Token::wrap()` makes of `S`.
+template < typename S, typename Token >
+using _wrapped_t =
+    std::remove_cvref_t< decltype( std::declval< Token const& >().wrap( std::declval< S >() ) ) >;
+
+template < typename Token >
+using _association_t = decltype( std::declval< Token const& >().try_associate() );
+
 /// The count of associations and the state of a scope. The last association to go unlinks and calls
 /// every node that waits in `_start_join()`.
 struct _scope_core
@@ -8967,6 +8975,186 @@ private:
         _scope_core         _core;
         inplace_stop_source _stop;
 };
+
+template < sender S, scope_association Assoc, receiver R >
+struct _associate_op;
+
+/// The sender of `associate`. `_s` exists exactly while `_assoc` holds an association, and is
+/// destroyed before that is released: what the sender refers to may go away with the scope.
+template < sender S, scope_association Assoc >
+struct _associate
+{
+        using sender_concept = sender_t;
+
+        template < typename Env >
+        using _completions = _sigs_merge_t<
+            _sender_completions_t< S, std::remove_cvref_t< Env > >,
+            completion_signatures< set_stopped_t() > >;
+
+        template < typename Env >
+        _completions< Env > get_completion_signatures( Env&& /*env*/ ) const noexcept
+        {
+                return {};
+        }
+
+        template < scope_token Token, sender T >
+        _associate( Token const& token, T&& s )
+          : _s( token.wrap( (T&&) s ) )
+          , _assoc( [&] {
+                  auto assoc = token.try_associate();
+                  if ( !assoc )
+                          std::destroy_at( std::addressof( _s ) );
+                  return assoc;
+          }() )
+        {
+        }
+
+        _associate( _associate const& other )
+                requires( std::copy_constructible< S > )
+          : _assoc( other._assoc.try_associate() )
+        {
+                if ( _assoc )
+                        ::new ( static_cast< void* >( std::addressof( _s ) ) ) S( other._s );
+        }
+
+        _associate( _associate&& other ) noexcept( std::is_nothrow_move_constructible_v< S > )
+          : _assoc( [&] {
+                  if ( !other._assoc )
+                          return std::move( other._assoc );
+                  ::new ( static_cast< void* >( std::addressof( _s ) ) ) S( std::move( other._s ) );
+                  return other._release();
+          }() )
+        {
+        }
+
+        _associate& operator=( _associate const& ) = delete;
+        _associate& operator=( _associate&& )      = delete;
+
+        ~_associate()
+        {
+                if ( _assoc )
+                        std::destroy_at( std::addressof( _s ) );
+        }
+
+        template < receiver R >
+        _associate_op< S, Assoc, R > connect( R receiver ) &&
+        {
+                static_assert(
+                    receiver_for< R, _associate >,
+                    "Receiver does not satisfy the requirements for the associate sender's completion signatures" );
+                return { std::move( *this ), std::move( receiver ) };
+        }
+
+        template < receiver R >
+                requires( std::copy_constructible< S > )
+        _associate_op< S, Assoc, R > connect( R receiver ) const&
+        {
+                return _associate{ *this }.connect( std::move( receiver ) );
+        }
+
+        /// Destroys the sender and hands over its association. Precondition: there is one.
+        [[nodiscard]] Assoc _release() noexcept
+        {
+                std::destroy_at( std::addressof( _s ) );
+                return std::move( _assoc );
+        }
+
+        union
+        {
+                S _s;
+        };
+        Assoc _assoc;
+};
+
+/// The operation of `associate`: that of `S` while `_assoc` holds an association, else the receiver
+/// to complete stopped. The operation of `S` is destroyed before the association is released.
+template < sender S, scope_association Assoc, receiver R >
+struct _associate_op
+{
+        using operation_state_concept = operation_state_t;
+
+        _associate_op( _associate< S, Assoc >&& s, R r )
+          : _assoc( [&] {
+                  if ( s._assoc ) {
+                          ::new ( static_cast< void* >( std::addressof( _op ) ) )
+                              _op_t( ecor::connect( std::move( s._s ), std::move( r ) ) );
+                          return s._release();
+                  }
+                  ::new ( static_cast< void* >( std::addressof( _r ) ) ) R( std::move( r ) );
+                  return std::move( s._assoc );
+          }() )
+        {
+        }
+
+        _associate_op( _associate_op const& )            = delete;
+        _associate_op& operator=( _associate_op const& ) = delete;
+
+        ~_associate_op()
+        {
+                if ( _assoc )
+                        std::destroy_at( std::addressof( _op ) );
+                else
+                        std::destroy_at( std::addressof( _r ) );
+        }
+
+        void start()
+        {
+                if ( _assoc )
+                        _op.start();
+                else
+                        _r.set_stopped();
+        }
+
+private:
+        using _op_t = connect_type< S, R >;
+
+        union
+        {
+                _op_t _op;
+                R     _r;
+        };
+        Assoc _assoc;
+};
+
+template < typename S, typename Token >
+using _associate_t = _associate< _wrapped_t< S, Token >, _association_t< Token > >;
+
+/// The adaptor `associate( token )` returns.
+template < typename Token >
+struct _associate_closure : sender_adaptor_closure< _associate_closure< Token > >
+{
+        Token _token;
+
+        template < sender S >
+        ECOR_FORCE_INLINE auto operator()( S&& s ) const
+        {
+                using result_t = _associate_t< S, Token >;
+                return result_t{ _token, (S&&) s };
+        }
+};
+
+/// P2300's `associate`: a sender that keeps the scope of `token` waiting. The scope is asked for an
+/// association at once; the sender holds it, then the operation, until that is destroyed.
+///
+/// When the scope refuses, the sender before it is destroyed at once, and the result completes
+/// stopped. A copy of the result asks the scope for an association of its own.
+///
+/// Usage: `co_await ecor::associate( work(), scope.get_token() );`
+inline constexpr struct associate_t
+{
+        template < scope_token Token >
+        constexpr auto operator()( Token token ) const
+        {
+                return _associate_closure< Token >{ {}, std::move( token ) };
+        }
+
+        template < sender S, scope_token Token >
+        auto operator()( S s, Token token ) const
+        {
+                return _associate_t< S, Token >{ token, std::move( s ) };
+        }
+
+} associate{};
 
 /// -------------------------------------------------------------------------------
 /// async_arena — asynchronous reference-counted lifetime management
